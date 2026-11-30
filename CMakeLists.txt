@@ -39,7 +39,7 @@ if(IYA_SAML_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
+    GIT_TAG eb8d751db27bb3b6d5bc244e2be7f57440a73209)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
   set(IYA_SAML_PEP_TARGET iya::pep)
