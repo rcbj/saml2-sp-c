@@ -165,7 +165,14 @@ const char* iya_saml_ssf_client_certificate(const iya_saml_sp* sp);
 const char* iya_saml_ssf_client_key(const iya_saml_sp* sp);
 int iya_saml_add_subjects(const iya_saml_sp* sp);
 
-/* The embedded PEP. The *_json members are JSON objects, or NULL for {}. */
+/* The embedded PEP. 1 when this library was built with it (-DIYA_SAML_PEP=ON,
+   the default), 0 when not; a configuration with a pep section is then
+   refused at load, and every decision is "unavailable" (403).
+   The *_json members of the access are JSON objects, or NULL for {}: the
+   action's and the resource's AuthZEN properties, and further AuthZEN context
+   (its application and supported_obligations are the PEP's). */
+int iya_saml_has_pep(void);
+
 typedef struct iya_saml_access {
   const char* action;
   const char* resource_type;
@@ -176,15 +183,17 @@ typedef struct iya_saml_access {
 } iya_saml_access;
 
 /* kind is "permit", "deny" or "unavailable". A Permit is http_status 200 and
-   permit 1; everything else is 403. obligations_json is the Permit's
-   obligations as a JSON array of {id, type, properties}; free it with
-   iya_saml_decision_free. */
+   permit 1; everything else is 403. obligations_json and advice_json are the
+   Permit's obligations (each must be discharged before access is given) and
+   advice (may be ignored), each a JSON array of {id, type, properties}, "[]"
+   when there are none; free both with iya_saml_decision_free. */
 typedef struct iya_saml_decision {
   char kind[32];
   char why[2048];
   int http_status;
   int permit;
   char* obligations_json;
+  char* advice_json;
 } iya_saml_decision;
 
 /* login NULL is no signed-in session (a Deny). A missing pep section is

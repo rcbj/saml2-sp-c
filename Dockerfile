@@ -21,6 +21,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 RUN ctest --test-dir build --output-on-failure
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_saml iya_saml IYA_SAML
+# The library without the embedded PEP (-DIYA_SAML_PEP=OFF): iya-pep-c is not
+# fetched, the suite runs without the PEP's tests, a pep section is refused at
+# load (TestThePepBuildOption), and the installed package needs no iya_pep.
+RUN cmake -S . -B build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_SAML_PEP=OFF \
+ && cmake --build build-nopep -j \
+ && test ! -e build-nopep/_deps/iya_pep-src \
+ && grep -q "define IYA_SAML_PEP 0" build-nopep/include/iya/saml_build.h \
+ && ctest --test-dir build-nopep --output-on-failure \
+ && cmake --install build-nopep --prefix /tmp/pkg-nopep >/dev/null \
+ && test -z "$(find /tmp/pkg-nopep -name 'libiya_pep*' -o -name 'iya_pepConfig.cmake')" \
+ && cmake -S tests/package -B /tmp/consumer-nopep -DCMAKE_PREFIX_PATH=/tmp/pkg-nopep \
+      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" >/dev/null \
+ && cmake --build /tmp/consumer-nopep >/dev/null \
+ && /tmp/consumer-nopep/consumer
 
 FROM debian:bookworm-slim
 # python3 and openssl run scripts/configure_iya_sts.py inside this image, where

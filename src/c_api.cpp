@@ -92,6 +92,21 @@ iya::saml::SamlLogin login_from(const iya_saml_acs_result* in) {
   return login;
 }
 
+// Every decision reaches C through here: kind, why, the status, and the
+// Permit's obligations and advice as JSON arrays of {id, type, properties}.
+void fill_plain(const char* kind, const std::string& why, bool permit, const std::string& obligations, const std::string& advice,
+                iya_saml_decision* out) {
+  if (!out) return;
+  std::memset(out, 0, sizeof *out);
+  std::snprintf(out->kind, sizeof out->kind, "%s", kind);
+  std::snprintf(out->why, sizeof out->why, "%s", why.c_str());
+  out->http_status = permit ? 200 : 403;
+  out->permit = permit ? 1 : 0;
+  out->obligations_json = dup_str(obligations);
+  out->advice_json = dup_str(advice);
+}
+
+#if IYA_SAML_PEP
 iya::pep::J object_or_empty(const char* text, const char* what) {
   if (!text || !text[0]) return iya::pep::J::obj();
   iya::pep::J parsed;
@@ -113,24 +128,45 @@ iya::pep::Access access_from(const iya_saml_access* in) {
   return access;
 }
 
-void fill_decision(const iya::pep::Decision& decision, iya_saml_decision* out) {
-  if (!out) return;
-  std::memset(out, 0, sizeof *out);
-  const char* kind = decision.kind == iya::pep::DecisionKind::Permit ? "permit" : decision.kind == iya::pep::DecisionKind::Deny ? "deny" : "unavailable";
-  std::snprintf(out->kind, sizeof out->kind, "%s", kind);
-  std::snprintf(out->why, sizeof out->why, "%s", decision.why.c_str());
-  out->http_status = decision.HttpStatus();
-  out->permit = decision.IsPermit() ? 1 : 0;
+std::string obligations_text(const std::vector<iya::pep::Obligation>& items) {
   iya::pep::J list = iya::pep::J::arr();
-  for (const iya::pep::Obligation& obligation : decision.obligations) {
+  for (const iya::pep::Obligation& obligation : items) {
     iya::pep::J one = iya::pep::J::obj();
     one.set("id", iya::pep::J::str(obligation.id));
     one.set("type", iya::pep::J::str(obligation.kind));
     one.set("properties", obligation.properties);
     list.a.push_back(std::move(one));
   }
-  out->obligations_json = dup_str(iya::pep::Stringify(list));
+  return iya::pep::Stringify(list);
 }
+
+void fill_decision(const iya::pep::Decision& decision, iya_saml_decision* out) {
+  const char* kind = decision.kind == iya::pep::DecisionKind::Permit ? "permit" : decision.kind == iya::pep::DecisionKind::Deny ? "deny" : "unavailable";
+  fill_plain(kind, decision.why, decision.IsPermit(), obligations_text(decision.obligations), obligations_text(decision.advice), out);
+}
+#else
+// Without the embedded PEP the access is still checked, so a call that is
+// wrong stays wrong whichever build it meets.
+void check_object(const char* text, const char* what) {
+  if (!text || !text[0]) return;
+  iya::saml::Json parsed;
+  try {
+    parsed = iya::saml::parse_json(text);
+  } catch (const std::exception&) {
+    throw iya::saml::Failure("config", std::string(what) + " is not JSON");
+  }
+  if (parsed.type != iya::saml::Json::Type::Object) throw iya::saml::Failure("config", std::string(what) + " must be a JSON object");
+}
+
+void check_access(const iya_saml_access* in) {
+  if (!in) throw iya::saml::Failure("config", "access is required");
+  check_object(in->resource_properties_json, "access.resource_properties_json");
+  check_object(in->action_properties_json, "access.action_properties_json");
+  check_object(in->context_json, "access.context_json");
+}
+
+const char* const kNoPep = "no pep section is configured: this build has no embedded PEP (build with -DIYA_SAML_PEP=ON)";
+#endif
 
 }  // namespace
 
@@ -554,7 +590,9 @@ iya_saml_receiver* iya_saml_receiver_create(const iya_saml_receiver_options* giv
     options.tls_key = or_empty(given->tls_key);
     options.description = or_empty(given->description);
     options.add_subjects = given->add_subjects != 0;
+#if IYA_SAML_PEP
     if (given->pep_of) options.pep = reinterpret_cast<const SpBox*>(given->pep_of)->provider.pep();
+#endif
     options.on_end_sessions = [raw = box.get()](const std::vector<std::string>& ids, iya::saml::SignalEvent& event) {
       if (!raw->on_end) return;
       std::vector<const char*> pointers;
@@ -612,12 +650,18 @@ int iya_saml_decide(const iya_saml_sp* sp, const iya_saml_acs_result* login, con
                     iya_saml_error* err) {
   try {
     if (!sp) throw iya::saml::Failure("config", "service provider is null");
+#if IYA_SAML_PEP
     iya::pep::Access asked = access_from(access);
     if (!login) {
       fill_decision(iya::pep::Decision::Deny("no signed-in session"), out);
       return 0;
     }
     fill_decision(reinterpret_cast<const SpBox*>(sp)->provider.decide(login_from(login), asked), out);
+#else
+    check_access(access);
+    if (!login) fill_plain("deny", "no signed-in session", false, "[]", "[]", out);
+    else fill_plain("unavailable", kNoPep, false, "[]", "[]", out);
+#endif
     return 0;
   } catch (const iya::saml::Failure& failure) {
     fill_error(err, failure);
@@ -632,6 +676,7 @@ int iya_saml_decide_session(const iya_saml_sp* sp, iya_saml_receiver* receiver, 
   try {
     if (!sp) throw iya::saml::Failure("config", "service provider is null");
     if (!receiver) throw iya::saml::Failure("config", "receiver is null");
+#if IYA_SAML_PEP
     iya::pep::Access asked = access_from(access);
     if (!login) {
       fill_decision(iya::pep::Decision::Deny("no signed-in session"), out);
@@ -639,6 +684,12 @@ int iya_saml_decide_session(const iya_saml_sp* sp, iya_saml_receiver* receiver, 
     }
     auto& sessions = reinterpret_cast<ReceiverBox*>(receiver)->receiver->sessions();
     fill_decision(reinterpret_cast<const SpBox*>(sp)->provider.decide_session(sessions, or_empty(local_id), login_from(login), asked), out);
+#else
+    check_access(access);
+    auto& sessions = reinterpret_cast<ReceiverBox*>(receiver)->receiver->sessions();
+    if (!login || !sessions.contains(or_empty(local_id))) fill_plain("deny", "no signed-in session", false, "[]", "[]", out);
+    else fill_plain("unavailable", kNoPep, false, "[]", "[]", out);
+#endif
     return 0;
   } catch (const iya::saml::Failure& failure) {
     fill_error(err, failure);
@@ -652,13 +703,15 @@ void iya_saml_decision_free(iya_saml_decision* decision) {
   if (!decision) return;
   std::free(decision->obligations_json);
   decision->obligations_json = nullptr;
+  std::free(decision->advice_json);
+  decision->advice_json = nullptr;
 }
 
 int iya_saml_pep_status(const iya_saml_sp* sp, char** json_out, iya_saml_error* err) {
   try {
     if (!sp || !json_out) throw iya::saml::Failure("config", "service provider and json_out are required");
-    auto pep = reinterpret_cast<const SpBox*>(sp)->provider.pep();
-    *json_out = dup_str(iya::saml::json_dump(iya::saml::pep_status_json(pep.get(), pep != nullptr, "")));
+    const iya::saml::ServiceProvider& provider = reinterpret_cast<const SpBox*>(sp)->provider;
+    *json_out = dup_str(iya::saml::json_dump(iya::saml::pep_status_of(&provider, provider.has_pep(), "")));
     return 0;
   } catch (const iya::saml::Failure& failure) {
     fill_error(err, failure);
@@ -667,6 +720,8 @@ int iya_saml_pep_status(const iya_saml_sp* sp, char** json_out, iya_saml_error* 
     return fail_unknown(err, ex);
   }
 }
+
+int iya_saml_has_pep(void) { return IYA_SAML_PEP ? 1 : 0; }
 
 void iya_saml_string_free(char* value) { std::free(value); }
 

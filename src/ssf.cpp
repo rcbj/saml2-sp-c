@@ -590,6 +590,10 @@ Json with_requested_events(ReceiverImpl& receiver, Json stream, const std::strin
 }
 
 void report_pep_stream(ReceiverImpl& receiver, bool ok) {
+#if !IYA_SAML_PEP
+  (void)receiver;
+  (void)ok;
+#else
   if (!receiver.pep) return;
   iya::pep::EventStream state = iya::pep::EventStream::Down;
   if (ok) {
@@ -598,6 +602,7 @@ void report_pep_stream(ReceiverImpl& receiver, bool ok) {
     state = *receiver.pep_carried;
   }
   receiver.pep->SetEventStream(state);
+#endif
 }
 
 Json ensure_stream(ReceiverImpl& receiver) {
@@ -915,6 +920,7 @@ void ReceiverImpl::start() {
   std::string endpoint = delivery->str_or("endpoint_url");
   int delivered = 0;
   if (const Json* list = created.find("events_delivered"); list && list->type == Json::Type::Array) delivered = static_cast<int>(list->items.size());
+#if IYA_SAML_PEP
   bool have_carried = false;
   iya::pep::EventStream carried_state = iya::pep::EventStream::None;
   if (pep) {
@@ -934,10 +940,13 @@ void ReceiverImpl::start() {
     have_carried = true;
     pep->SetEventStream(carried_state);
   }
+#endif
   {
     std::lock_guard<std::mutex> data(mu);
     stream = std::move(created);
+#if IYA_SAML_PEP
     if (have_carried) pep_carried = carried_state;
+#endif
   }
   {
     std::lock_guard<std::mutex> lock(sched);
@@ -946,6 +955,7 @@ void ReceiverImpl::start() {
   }
   // The policies-changed event is about this application. Name it first, and never remove it,
   // or a later person subject would narrow the stream away from it.
+#if IYA_SAML_PEP
   if (add_subjects && pep) {
     std::string application = pep->Config().application;
     if (!application.empty()) {
@@ -957,6 +967,7 @@ void ReceiverImpl::start() {
       subject_calls.insert(subject_calls.begin(), std::move(call));
     }
   }
+#endif
   log_line(*this, "info", "ssf: polling stream " + stream_id + " at " + endpoint + ", delivering " + std::to_string(delivered) + " event type(s)");
   cycle();
 }
@@ -974,7 +985,9 @@ void ReceiverImpl::stop() {
     }
   }
   if (joined.joinable()) joined.join();
+#if IYA_SAML_PEP
   if (pep) pep->SetEventStream(iya::pep::EventStream::Down);
+#endif
 }
 
 std::string ReceiverImpl::stream_id() const {
@@ -998,6 +1011,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
   if (!starts_with(options.transmitter, "http://") && !starts_with(options.transmitter, "https://")) {
     throw Failure("config", "transmitter must be an http(s) URL");
   }
+#if IYA_SAML_PEP
   if (options.pep && !options.tls_key.empty()) {
     std::optional<std::string> thumb = iya::pep::PemThumbprint(options.tls_key);
     if (thumb && *thumb == options.pep->KeyThumbprint()) {
@@ -1005,6 +1019,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
                     "the receiver's TLS client key (ssf.clientKey, or the SP's privateKey it falls back to) is pep.assertionKey; the PEP needs a key of its own");
     }
   }
+#endif
   auto impl = std::make_unique<Impl>();
   ReceiverImpl& core = impl->core;
   core.transmitter = options.transmitter;
@@ -1016,6 +1031,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
   core.has_tls = !options.tls_cert.empty() || !options.tls_key.empty() || !options.tls_ca.empty();
   core.events_requested = default_events_requested();
   core.add_subjects = options.add_subjects;
+#if IYA_SAML_PEP
   if (options.pep) {
     const iya::pep::PepConfig& cfg = options.pep->Config();
     bool wants = cfg.mode == iya::pep::Mode::Local || cfg.permit_cache_ms > 0;
@@ -1038,6 +1054,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
       });
     }
   }
+#endif
   for (const std::string& item : default_ending_events()) core.end_on[item] = true;
   core.subject_attribute = kDefaultSubject;
   core.description = options.description;

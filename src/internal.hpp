@@ -216,7 +216,9 @@ struct ResolvedConfig {
   std::string name_id_format;
   bool has_pep = false;
   Json pep_section;
+#if IYA_SAML_PEP
   std::shared_ptr<iya::pep::Pep> pep;
+#endif
   std::string ssf_client_certificate;
   std::string ssf_client_key;
   bool add_subjects = true;
@@ -302,8 +304,15 @@ std::string expand_placeholder(std::string value);
 std::string material_text(const std::string& raw, const std::string& base, const std::string& what);
 void fill_pep_and_ssf(ResolvedConfig& out, const Json& config, const std::string& base);
 void attach_pep(SpImpl& sp);
+#if IYA_SAML_PEP
 iya::pep::J to_pep_j(const Json& value);
 Json pep_status_json(const iya::pep::Pep* pep, bool configured, const std::string& load_error);
+#endif
+// The PEP's status for a host's page: {} when nothing is configured, and only
+// running false and lastError when the service provider did not load.
+Json pep_status_of(const ServiceProvider* sp, bool configured, const std::string& load_error);
+// The refusal of a pep section in a build without the embedded PEP.
+extern const char* const kNoPepBuild;
 std::string display_name(const SamlLogin& login);
 
 std::map<std::string, std::string> subject_of(const Json& sub_id, const std::string& issuer);
@@ -351,11 +360,15 @@ struct ReceiverImpl {
   int max_events = 50;
   std::function<void(const std::string& level, const std::string& message)> log;
   bool add_subjects = true;
+#if IYA_SAML_PEP
   // Set only when the PEP wants policy events (local, or a central permit cache).
   std::shared_ptr<iya::pep::Pep> pep;
+#endif
   std::vector<SubjectCall> subject_calls;
   std::optional<std::string> subject_error;
+#if IYA_SAML_PEP
   std::optional<iya::pep::EventStream> pep_carried;
+#endif
 
   mutable std::mutex mu;
   Json config;

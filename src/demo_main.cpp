@@ -279,7 +279,9 @@ void start_receiver(iya::saml::ServiceProvider& sp) {
   options.description = "saml2-sp demo (" + sp.entity_id() + ")";
   options.poll_interval_ms = g_ssf_poll_ms;
   options.add_subjects = sp.add_subjects();
+#if IYA_SAML_PEP
   options.pep = sp.pep();
+#endif
   options.on_end_sessions = [](const std::vector<std::string>& ids, iya::saml::SignalEvent&) {
     std::lock_guard<std::mutex> lock(g_sessions_mu);
     for (const std::string& id : ids) g_sessions.erase(id);
@@ -437,8 +439,7 @@ std::string json_shown(const iya::saml::Json* value) {
 
 std::string pep_fragment() {
   std::string err = g_sp ? "" : g_sp_error;
-  const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
-  iya::saml::Json state = iya::saml::pep_status_json(pep, true, err);
+  iya::saml::Json state = iya::saml::pep_status_of(g_sp.get(), true, err);
   static const char* keys[] = {"name",        "mode",           "application", "registered", "running",   "holdsPolicy",
                                "policyCount", "syncToken",      "eventStream", "eventsReceived", "decisions", "lastError"};
   std::string rows;
@@ -514,8 +515,7 @@ void handle(int fd, const Request& request) {
     out.fields.emplace_back("events", list);
     if (g_file_has_pep) {
       std::string err = g_sp ? "" : g_sp_error;
-      const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
-      out.fields.emplace_back("pep", iya::saml::pep_status_json(pep, true, err));
+      out.fields.emplace_back("pep", iya::saml::pep_status_of(g_sp.get(), true, err));
     }
     respond(fd, 200, "OK", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, iya::saml::json_dump(out));
     return;
@@ -687,38 +687,46 @@ void handle(int fd, const Request& request) {
       return;
     }
     std::string action = request.method == "GET" ? "read" : "write";
+    bool permitted = false;
+    bool denied = false;
+    std::string why = "no pep section is configured";
+#if IYA_SAML_PEP
     iya::pep::Access access = iya::pep::Access::Of(action, protected_type, protected_id);
-    iya::pep::Decision decision = iya::pep::Decision::Unavailable("no pep section is configured");
+    iya::pep::Decision decision = iya::pep::Decision::Unavailable(why);
     if (g_receiver) decision = sp->decide_session(g_receiver->sessions(), sid, current.login, access);
     else if (sp->pep()) decision = sp->decide(current.login, access);
+    permitted = decision.IsPermit();
+    denied = decision.kind == iya::pep::DecisionKind::Deny;
+    why = decision.why;
+#endif
     std::string title;
     std::string inner;
     std::string note =
         "<p><small>The policy permits read on attribute-protected when attr1 is abc123. The PEP asked the PIP; the value is not in the assertion.</small></p>";
     if (protected_type == "attribute-protected") {
-      if (decision.IsPermit()) {
+      if (permitted) {
         title = "Attribute-protected";
         inner = "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + note;
-      } else if (decision.kind == iya::pep::DecisionKind::Deny) {
+      } else if (denied) {
         title = "Forbidden";
-        inner = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + html_escape(decision.why) + "</p>" + note;
+        inner = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + html_escape(why) + "</p>" + note;
       } else {
         title = "Forbidden";
-        inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(decision.why) + "</p>";
+        inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(why) + "</p>";
       }
-    } else if (decision.IsPermit()) {
+    } else if (permitted) {
       title = "Order " + protected_id;
       inner = "<h1>Order " + html_escape(protected_id) + "</h1><p>The PEP permitted <code>" + html_escape(action) + "</code>.</p>";
-    } else if (decision.kind == iya::pep::DecisionKind::Deny) {
+    } else if (denied) {
       title = "Forbidden";
       inner = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied <code>" + html_escape(action) + "</code> on order " + html_escape(protected_id) +
-              ": " + html_escape(decision.why) + "</p>";
+              ": " + html_escape(why) + "</p>";
     } else {
       title = "Forbidden";
-      inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(decision.why) + "</p>";
+      inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(why) + "</p>";
     }
     std::string who = "<p>Signed in as <strong>" + html_escape(iya::saml::display_name(current.login)) + "</strong>.</p>";
-    write_page(fd, title, site_nav() + who + inner, decision.HttpStatus(), true);
+    write_page(fd, title, site_nav() + who + inner, (permitted ? 200 : 403), true);
     return;
   }
   if (request.path == "/pep-status" && request.method == "GET") {
@@ -732,8 +740,7 @@ void handle(int fd, const Request& request) {
     iya::saml::Json body;
     body.type = iya::saml::Json::Type::Object;
     std::string err = g_sp ? "" : g_sp_error;
-    const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
-    body.fields.emplace_back("pep", iya::saml::pep_status_json(pep, g_file_has_pep, g_file_has_pep ? err : ""));
+    body.fields.emplace_back("pep", iya::saml::pep_status_of(g_sp.get(), g_file_has_pep, g_file_has_pep ? err : ""));
     respond(fd, 200, "OK", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, iya::saml::json_dump(body));
     return;
   }

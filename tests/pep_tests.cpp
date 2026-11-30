@@ -1516,7 +1516,39 @@ void test_the_c_api() {
   expect(iya_saml_decide(sp, &login, &access, &decision, &err) == 0 && decision.permit && decision.http_status == 200 &&
              std::string(decision.kind) == "permit" && decision.obligations_json && std::string(decision.obligations_json) == "[]",
          "a Permit from C is 200");
+  expect(decision.advice_json && std::string(decision.advice_json) == "[]", "a Permit without advice has advice_json []");
   iya_saml_decision_free(&decision);
+  expect(decision.obligations_json == nullptr && decision.advice_json == nullptr, "iya_saml_decision_free clears both arrays");
+  {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    pdp.eval_body =
+        "{\"decision\":true,\"context\":{\"xacml_decision\":\"Permit\",\"advice\":[{\"id\":\"urn:example:advice:banner\","
+        "\"attributes\":[{\"id\":\"urn:example:text\",\"value\":\"be careful\"}]}]}}";
+    pdp.evaluation_bodies.clear();
+  }
+  iya_saml_access full{"read", "order", "42", "{\"owner\":\"alice\"}", "{\"method\":\"GET\"}", "{\"ip\":\"192.0.2.1\"}"};
+  expect(iya_saml_decide(sp, &login, &full, &decision, &err) == 0 && decision.permit && decision.advice_json &&
+             has(decision.advice_json, "\"id\":\"urn:example:advice:banner\"") && has(decision.advice_json, "\"type\":\"urn:example:advice:banner\"") &&
+             has(decision.advice_json, "be careful") && std::string(decision.obligations_json) == "[]",
+         std::string("the Permit's advice reaches C: ") + (decision.advice_json ? decision.advice_json : "(null)"));
+  iya_saml_decision_free(&decision);
+  {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    expect(pdp.evaluation_bodies.size() == 1, "one evaluation for the full access");
+    if (!pdp.evaluation_bodies.empty()) {
+      J sent = iya::pep::Parse(pdp.evaluation_bodies.back());
+      const J* resource = sent.find("resource");
+      const J* action = sent.find("action");
+      const J* context = sent.find("context");
+      expect(resource && resource->find("properties") && text_of(resource->find("properties")->find("owner")) == "alice",
+             "the resource properties are sent");
+      expect(action && action->find("properties") && text_of(action->find("properties")->find("method")) == "GET",
+             "the action properties are sent");
+      expect(context && text_of(context->find("ip")) == "192.0.2.1" && text_of(context->find("application")) == kSp,
+             "the context is sent, with the application the PEP's");
+    }
+    pdp.eval_body = "{\"decision\":true}";
+  }
   expect(iya_saml_pep_status(sp, &status, &err) == 0 && status && has(status, "\"mode\":\"central\"") && has(status, kSp), "the status from C");
   iya_saml_string_free(status);
 
