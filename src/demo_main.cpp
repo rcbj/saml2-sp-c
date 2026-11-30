@@ -44,6 +44,7 @@ std::string g_config_path;
 std::string g_secret;
 bool g_secure_cookies = true;
 bool g_signals_off = false;
+bool g_file_has_pep = false;
 std::string g_ssf_transmitter;
 int g_ssf_poll_ms = 0;
 std::string g_receiver_state = "not configured (no ssf block in the configuration file)";
@@ -65,6 +66,8 @@ std::map<std::string, Held> g_sessions;
 
 constexpr auto kSession = std::chrono::hours(8);
 constexpr const char* kSessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
+constexpr const char* kSignedInCsp =
+    "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
 void set_state(const std::string& state) {
   std::lock_guard<std::mutex> lock(g_live_mu);
@@ -248,6 +251,7 @@ void configure(int argc, char** argv) {
     g_ssf_transmitter = ssf->str_or("transmitter");
     if (const iya::saml::Json* n = ssf->find("pollIntervalMs"); n && n->type == iya::saml::Json::Type::Number) g_ssf_poll_ms = static_cast<int>(n->num);
   }
+  if (const iya::saml::Json* pep = file.find("pep"); pep && pep->type == iya::saml::Json::Type::Object) g_file_has_pep = true;
   std::string acs = file.str_or("acsUrl");
   std::string entity = file.str_or("entityId");
   if (!entity.empty() && !acs.empty()) {
@@ -269,11 +273,13 @@ void start_receiver(iya::saml::ServiceProvider& sp) {
   if (g_ssf_transmitter.empty() || g_receiver) return;
   iya::saml::ReceiverOptions options;
   options.transmitter = g_ssf_transmitter;
-  options.tls_cert = sp.certificate_pem();
-  options.tls_key = sp.private_key_pem();
+  options.tls_cert = sp.ssf_client_certificate().empty() ? sp.certificate_pem() : sp.ssf_client_certificate();
+  options.tls_key = sp.ssf_client_key().empty() ? sp.private_key_pem() : sp.ssf_client_key();
   if (!sp.idp_ca().empty()) options.tls_ca = sp.idp_ca();
   options.description = "saml2-sp demo (" + sp.entity_id() + ")";
   options.poll_interval_ms = g_ssf_poll_ms;
+  options.add_subjects = sp.add_subjects();
+  options.pep = sp.pep();
   options.on_end_sessions = [](const std::vector<std::string>& ids, iya::saml::SignalEvent&) {
     std::lock_guard<std::mutex> lock(g_sessions_mu);
     for (const std::string& id : ids) g_sessions.erase(id);
@@ -404,10 +410,43 @@ void respond(int fd, int status, const std::string& reason, const std::vector<st
   send_all(fd, body);
 }
 
-void write_page(int fd, const std::string& title, const std::string& body, int status) {
+void write_page(int fd, const std::string& title, const std::string& body, int status, bool signed_in_policy = false, const std::string& scripts = "") {
   std::string html = "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>" + html_escape(title) +
-                     "</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body>" + body + "</body></html>";
-  respond(fd, status, status == 200 ? "OK" : "Error", {{"content-type", "text/html; charset=utf-8"}}, html);
+                     "</title><link rel=\"stylesheet\" href=\"/styles.css\">" + scripts + "</head><body>" + body + "</body></html>";
+  std::string reason = "Error";
+  if (status == 200) reason = "OK";
+  else if (status == 401) reason = "Unauthorized";
+  else if (status == 403) reason = "Forbidden";
+  std::vector<std::pair<std::string, std::string>> headers{{"content-type", "text/html; charset=utf-8"}};
+  if (signed_in_policy) headers.emplace_back("content-security-policy", kSignedInCsp);
+  respond(fd, status, reason, headers, html);
+}
+
+std::string site_nav() {
+  return "<nav class=\"page-tabs\" aria-label=\"Demo pages\"><a href=\"/\">Demo home</a>"
+         "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
+}
+
+std::string json_shown(const iya::saml::Json* value) {
+  if (!value) return "";
+  if (value->type == iya::saml::Json::Type::String) return value->text;
+  if (value->type == iya::saml::Json::Type::Bool) return value->b ? "true" : "false";
+  if (value->type == iya::saml::Json::Type::Number) return value->text.empty() ? std::to_string(static_cast<long long>(value->num)) : value->text;
+  return "";
+}
+
+std::string pep_fragment() {
+  std::string err = g_sp ? "" : g_sp_error;
+  const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
+  iya::saml::Json state = iya::saml::pep_status_json(pep, true, err);
+  static const char* keys[] = {"name",        "mode",           "application", "registered", "running",   "holdsPolicy",
+                               "policyCount", "syncToken",      "eventStream", "eventsReceived", "decisions", "lastError"};
+  std::string rows;
+  for (const char* key : keys) {
+    rows += "<tr><th>" + html_escape(key) + "</th><td>" + html_escape(json_shown(state.find(key))) + "</td></tr>";
+  }
+  return "<details class=\"pane card\" id=\"pep-state\" open><summary><h2>Policy enforcement</h2></summary><table class=\"facts\">" + rows +
+         "</table></details>";
 }
 
 std::string acs_path(iya::saml::ServiceProvider& sp) {
@@ -473,11 +512,18 @@ void handle(int fd, const Request& request) {
       }
     }
     out.fields.emplace_back("events", list);
+    if (g_file_has_pep) {
+      std::string err = g_sp ? "" : g_sp_error;
+      const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
+      out.fields.emplace_back("pep", iya::saml::pep_status_json(pep, true, err));
+    }
     respond(fd, 200, "OK", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, iya::saml::json_dump(out));
     return;
   }
-  if (request.path == "/styles.css" || request.path == "/app.js") {
-    std::string file = request.path == "/styles.css" ? "demo/public/styles.css" : "demo/public/app.js";
+  if (request.path == "/styles.css" || request.path == "/app.js" || request.path == "/pep.js") {
+    std::string file = "demo/public/app.js";
+    if (request.path == "/styles.css") file = "demo/public/styles.css";
+    else if (request.path == "/pep.js") file = "demo/public/pep.js";
     std::string body = read_text(file);
     std::string type = request.path == "/styles.css" ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
     respond(fd, body.empty() ? 404 : 200, body.empty() ? "Not Found" : "OK", {{"content-type", type}}, body);
@@ -499,16 +545,22 @@ void handle(int fd, const Request& request) {
     auto cookies = cookies_of(request);
     Held current;
     bool signed_in = current_session(cookies["sid"], &current);
-    std::string body = "<h1>SAML service provider</h1>";
+    std::string body = site_nav() + "<h1>SAML service provider</h1>";
     if (!problem.empty() && !signed_in) body += "<p class=\"problem\">" + html_escape(problem) + "</p>";
     body += "<p>Shared Signals: " + html_escape(receiver_state()) + "</p>";
+    std::string scripts;
     if (signed_in) {
-      body += "<p>Signed in as <strong>" + html_escape(current.login.name_id) + "</strong> (" + html_escape(current.login.binding) + ").</p>";
+      body += "<p>Signed in as <strong>" + html_escape(iya::saml::display_name(current.login)) + "</strong> (" + html_escape(current.login.binding) +
+              ").</p>";
       body += "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>";
+      if (g_file_has_pep) {
+        body += "<div id=\"pep-panel\">" + pep_fragment() + "</div>";
+        scripts = "<script src=\"/pep.js\"></script>";
+      }
     } else if (problem.empty()) {
       body += "<p><a href=\"/login\">Sign in</a></p>";
     }
-    write_page(fd, "saml2-sp", body, 200);
+    write_page(fd, "saml2-sp", body, 200, signed_in, scripts);
     return;
   }
   if (request.path == "/login" && request.method == "GET") {
@@ -521,6 +573,7 @@ void handle(int fd, const Request& request) {
     iya::saml::LoginOptions options;
     options.relay_state = "/";
     options.nonce = b64url(random_bytes(16));
+    options.force_authn = query_get(request.query, "force") == "1";
     if (asked == "post" || asked == "redirect" || asked == "artifact") options.response_binding = asked;
     try {
       iya::saml::LoginRequest made = sp->login(options);
@@ -601,6 +654,98 @@ void handle(int fd, const Request& request) {
       if (g_receiver) g_receiver->untrack(sid);
     }
     respond(fd, 303, "See Other", {{"set-cookie", cookie_header("sid", "", "/", 0, "Lax")}, {"location", "/"}}, "");
+    return;
+  }
+  std::string protected_type;
+  std::string protected_id;
+  bool is_protected = false;
+  if (request.path == "/attribute-protected") {
+    is_protected = true;
+    protected_type = "attribute-protected";
+    protected_id = "attr1";
+  } else if (request.path.size() > 8 && request.path.compare(0, 8, "/orders/") == 0) {
+    std::string rest = request.path.substr(8);
+    if (!rest.empty() && rest.find('/') == std::string::npos) {
+      is_protected = true;
+      protected_type = "order";
+      protected_id = rest;
+    }
+  }
+  if (is_protected) {
+    auto cookies = cookies_of(request);
+    std::string sid = cookies.count("sid") ? cookies["sid"] : "";
+    Held current;
+    // A missing session is 401 before the service provider is loaded, so an empty configuration still says sign in.
+    if (!current_session(sid, &current)) {
+      write_page(fd, "Sign in first", site_nav() + "<h1>Sign in first</h1><p><a href=\"/login\">Sign in</a></p>", 401);
+      return;
+    }
+    iya::saml::ServiceProvider* sp = provider();
+    if (!sp) {
+      write_page(fd, "Not allowed",
+                 site_nav() + "<h1>Not allowed</h1><p class=\"problem\">No decision could be asked for: the service provider is not configured</p>", 403, true);
+      return;
+    }
+    std::string action = request.method == "GET" ? "read" : "write";
+    iya::pep::Access access = iya::pep::Access::Of(action, protected_type, protected_id);
+    iya::pep::Decision decision = iya::pep::Decision::Unavailable("no pep section is configured");
+    if (g_receiver) decision = sp->decide_session(g_receiver->sessions(), sid, current.login, access);
+    else if (sp->pep()) decision = sp->decide(current.login, access);
+    std::string title;
+    std::string inner;
+    std::string note =
+        "<p><small>The policy permits read on attribute-protected when attr1 is abc123. The PEP asked the PIP; the value is not in the assertion.</small></p>";
+    if (protected_type == "attribute-protected") {
+      if (decision.IsPermit()) {
+        title = "Attribute-protected";
+        inner = "<h1>Allowed</h1><p class=\"notice\">The PEP permitted it: your <code>attr1</code> is <code>abc123</code>.</p>" + note;
+      } else if (decision.kind == iya::pep::DecisionKind::Deny) {
+        title = "Forbidden";
+        inner = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied it: " + html_escape(decision.why) + "</p>" + note;
+      } else {
+        title = "Forbidden";
+        inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(decision.why) + "</p>";
+      }
+    } else if (decision.IsPermit()) {
+      title = "Order " + protected_id;
+      inner = "<h1>Order " + html_escape(protected_id) + "</h1><p>The PEP permitted <code>" + html_escape(action) + "</code>.</p>";
+    } else if (decision.kind == iya::pep::DecisionKind::Deny) {
+      title = "Forbidden";
+      inner = "<h1>Not allowed</h1><p class=\"problem\">The PEP denied <code>" + html_escape(action) + "</code> on order " + html_escape(protected_id) +
+              ": " + html_escape(decision.why) + "</p>";
+    } else {
+      title = "Forbidden";
+      inner = "<h1>No decision</h1><p class=\"problem\">The PEP could not decide: " + html_escape(decision.why) + "</p>";
+    }
+    std::string who = "<p>Signed in as <strong>" + html_escape(iya::saml::display_name(current.login)) + "</strong>.</p>";
+    write_page(fd, title, site_nav() + who + inner, decision.HttpStatus(), true);
+    return;
+  }
+  if (request.path == "/pep-status" && request.method == "GET") {
+    auto cookies = cookies_of(request);
+    Held current;
+    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+      respond(fd, 401, "Unauthorized", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, "{\"signedIn\": false}");
+      return;
+    }
+    provider();
+    iya::saml::Json body;
+    body.type = iya::saml::Json::Type::Object;
+    std::string err = g_sp ? "" : g_sp_error;
+    const iya::pep::Pep* pep = g_sp && g_sp->pep() ? g_sp->pep().get() : nullptr;
+    body.fields.emplace_back("pep", iya::saml::pep_status_json(pep, g_file_has_pep, g_file_has_pep ? err : ""));
+    respond(fd, 200, "OK", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, iya::saml::json_dump(body));
+    return;
+  }
+  if (request.path == "/pep-status.html" && request.method == "GET") {
+    auto cookies = cookies_of(request);
+    Held current;
+    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+      respond(fd, 401, "Unauthorized", {{"content-type", "text/plain; charset=utf-8"}}, "Sign in first");
+      return;
+    }
+    provider();
+    respond(fd, 200, "OK", {{"content-type", "text/html; charset=utf-8"}, {"cache-control", "no-store"}}, pep_fragment());
     return;
   }
   respond(fd, 404, "Not Found", {{"content-type", "text/plain"}}, "not found");

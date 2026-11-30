@@ -2,7 +2,7 @@
 
 Server-side SAML 2.0 service provider with CAEP and RISC for C and C++. The protocol is implemented once, in C++17. The C header declares the same operations as `extern "C"`. Those functions are defined in this library and call the C++ classes. C callers and C++ callers link one library binary.
 
-Version 0.1.2. License: MIT. `develop` and `main` are one commit.
+Version 0.2.0. License: MIT. `develop` and `main` are one commit when this tree is published.
 
 ## Using it from CMake
 
@@ -15,8 +15,9 @@ find_package(iya_saml REQUIRED)
 target_link_libraries(app PRIVATE iya::saml)
 ```
 
-The package finds the library's own dependencies, and the target carries the include
-directory and C++17. The Docker test stage checks this: it installs the static and the shared
+The package finds the library's own dependencies, `iya_pep` among them, and the target carries the include
+directory and C++17. `libiya_pep` is installed beside `libiya_saml`; the shared library's `INSTALL_RPATH`
+is `$ORIGIN` and the package adds that directory to a consumer's link line, so a shared consumer loads both. The Docker test stage checks this: it installs the static and the shared
 library and builds the C++ smoke test against each through `find_package` (`tests/package/`).
 
 A pull request merged into `main` releases the library after the test workflow succeeds on that commit: `release.yml` tags `v<VERSION>` and makes a GitHub Release, whose source archive is what a package recipe (such as a ConanCenter one) builds from. A direct push does not release. A tag that already exists stays. A pull request into `main` that changes the library must raise `VERSION`, which the CMake project, the package and the tag all read: `version-check.yml` fails it otherwise, so the bump lands on `develop` first. `release.yml` then tags the merge commit on `main`, and a change to tests, the demo, or the docs releases nothing.
@@ -57,7 +58,11 @@ C includes `iya_saml.h`. `iya_saml_create`, `iya_saml_login`, and `iya_saml_acs`
 
 ## Configuration
 
-`saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, and `ssf`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
+`saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, `ssf`, and `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
+
+A `pep` object turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)): the library registers it, sends heartbeats, pulls the policy and the catalogue, answers the PIP, decides locally (the default) or asks iya-sts centrally, and sends decision records. It does not reverse-proxy. The PEP is keyed on the SP's `entityId`, and `pdpUrl` defaults to the identity provider's `entityID`. `ServiceProvider::decide` and `decide_session` return a `Decision` whose `HttpStatus()` is 200 for a Permit and 403 for anything else; no policy, an unreachable PDP, a bad answer and an engine fault are `Unavailable`, never a Permit, and a Permit with an obligation the host did not list in `supportedObligations` is a Deny. Without a `pep` section every decision is `Unavailable`. The library always links [iya-pep-c](https://github.com/rcbj/iya-pep-c) at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`. It refuses a `pep.assertionKey` whose JWK thumbprint (`iya::pep::PemThumbprint`) is that of `privateKey` or `ssf.clientKey`.
+
+`ssf.clientCertificate` and `ssf.clientKey` (both or neither) are the Shared Signals receiver's own TLS client identity; without them it uses the SP key pair. `ssf.addSubjects` (default `true`) makes the receiver call Add Subject at sign-in and Remove Subject when a person's last session ends.
 
 `signals` omitted or `true` keeps the Shared Signals receiver available and is omitted from the resolved configuration. `false` turns it off, does not require transmitter metadata, does not start a receiver, and is stored as `signals: false`. Any other value is refused: `signals must be true or false`. SAML does not send OAuth scopes, so the flag does not change the `AuthnRequest`.
 
@@ -75,11 +80,11 @@ docker run --rm --user "$(id -u):$(id -g)" \
   saml2-sp metadata --config demo/saml.json
 ```
 
-`saml2-sp generate-keys` writes a self-signed RSA certificate. `saml2-sp metadata` writes the service-provider metadata.
+`saml2-sp generate-keys` writes a self-signed RSA certificate (`--cn` names it; the install script uses `CN=saml2-sp-c demo SP`). `saml2-sp metadata` writes the service-provider metadata.
 
 ## Shared Signals
 
-`iya::saml::SignalsReceiver::create` discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. `stop` waits until a poll already running has finished. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`. The C equivalents are `iya_saml_receiver_new`, `iya_saml_receiver_start`, `iya_saml_receiver_poll`, and `iya_saml_receiver_stop`.
+`iya::saml::SignalsReceiver::create` discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. `stop` waits until a poll already running has finished. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`. Given the PEP (`ReceiverOptions::pep`) in local mode, or central mode with a Permit cache, the receiver also asks for `pep-policies-changed` (PATCHing a reused stream that lacks it), hands it to the PEP, keeps the PEP told whether the stream carries it, and adds the application as an opaque subject. The C equivalents are `iya_saml_receiver_new`, `iya_saml_receiver_start`, `iya_saml_receiver_poll`, and `iya_saml_receiver_stop`.
 
 ## Tests
 
@@ -89,7 +94,7 @@ docker build --target test .
 
 The suite runs in a container. The `test` stage is not the default image. The last stage is the demo and does not run the suite.
 
-Signatures and decryption use OpenSSL. Exclusive canonicalization uses libxml2. The JSON parser and the HTTP client are in this repository. The stub identity provider is in the test files. Keys are generated in the test. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `idpCa` chain file is the trust store (the leaf alone is refused, and so is a forged leaf followed by the real CA certificates), that the host name is verified, and that `scripts/trust_chain.py` writes the whole chain.
+Signatures and decryption use OpenSSL. Exclusive canonicalization uses libxml2. The JSON parser and the HTTP client are in this repository. The stub identity provider is in the test files. Keys are generated in the test. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `idpCa` chain file is the trust store (the leaf alone is refused, and so is a forged leaf followed by the real CA certificates), that the host name is verified, and that `scripts/trust_chain.py` writes the whole chain. `TestEmbeddedPep` (`tests/pep_tests.cpp`) covers the embedded PEP against stub PDPs and transmitters, including every case of `tests/authzen/cases.json` through a local ServiceProvider, and `TestProtectedPagesAskThePep` the demo's protected pages; neither skips.
 
 ## Live iya-sts test and the nightly suite
 
@@ -119,7 +124,9 @@ The demo image build copies `demo/` after compiling, and `.dockerignore` admits 
 
 `docker compose up --build`. `GET /healthz` is `200` with body `ok` and does not dial an identity provider. `GET /live-status` reports the sign-in and the accepted Shared Signals events as JSON, without tokens or assertions. Pages: sign-in, `/login` (redirect or POST form), `/saml/acs`, logout, and metadata. Loopback entityID and assertion-consumer URLs follow `PORT` (default 3000). Other hosts stay as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. The default `http://localhost:3000` is not an explicit public URL. `demo/saml.json` uses `file:` placeholders and omits `signals`. Do not commit `demo/generated/`.
 
-With an `ssf` block and without `"signals": false`, the demo starts one poll receiver on the service provider's certificate (mutual TLS).
+`GET /orders/<id>` (`read`; any other method is `write`) and `GET /attribute-protected` (`read` on `attr1`) ask the PEP. Both are 401 signed out, 200 only on a Permit, and 403 for every other result. Every page links the home page and the two protected pages and shows the username, not the NameID. With a `pep` section the signed-in home page has a *Policy enforcement* pane (`demo/public/pep.js`, redrawn from `GET /pep-status.html`), `GET /pep-status` answers the PEP's status as JSON, and `GET /live-status` carries it under `pep`. `python3 scripts/configure_iya_sts.py --pep [local|central]` (a bare `--pep` is `local`) sets the PEP up: its service account `pep-saml-demo`, an EC P-256 key generated locally in `demo/generated/pep-key.pem` and certified through `issue-pep-credential`, the catalogue row `subject.acr` → `urn:example:acr`, the application's own policy, and the `pep` section.
+
+With an `ssf` block and without `"signals": false`, the demo starts one poll receiver (mutual TLS) on the client certificate the install script has the realm issue (`issue-tls-client-certificate`, label `saml2-sp-c demo SSF`, never `CN=localhost`), or on the service provider's certificate when there is none.
 
 ```sh
 python scripts/configure_iya_sts.py --config demo/saml.json

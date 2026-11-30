@@ -2767,14 +2767,22 @@ static int test_configure_script(void) {
       "with_ssf.write_text(json.dumps({**raw, 'ssf': {'transmitter': 'https://localhost:8081'}}))\n"
       "files = mod.files_of(str(with_ssf))\n"
       "assert files.ssf_transmitter == 'https://localhost:8081', files.ssf_transmitter\n"
-      "calls = mod.ssf_calls(files, 'https://localhost:8081', 'PEM')\n"
+      "calls = mod.ssf_calls(files, 'https://localhost:8081')\n"
       "paths = [call['path'].replace('https://localhost:8081/admin-api', '') for call in calls]\n"
-      "assert paths == ['/applications/add', '/roles/add-member', '/tls/trust/add', '/applications/add-certificate'], paths\n"
+      "assert paths == ['/applications/add', '/roles/add-member'], paths\n"
       "assert calls[0]['body'] == {'application': 'http://localhost:3000/saml/metadata', 'attribute': 'oauthAllowedScope', 'value': 'ssf.manage'}\n"
       "assert calls[1]['body'] == {'role': 'SSF_MANAGE', 'kind': 'application', 'member': 'http://localhost:3000/saml/metadata'}\n"
-      "assert any(call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(files, 'https://localhost:8081', '', 'x'))\n"
+      "client = mod.ssf_client_plan(files, 'https://localhost:8081')\n"
+      "client_paths = [call['path'] for call in client]\n"
+      "assert any(path.endswith('/applications/issue-tls-client-certificate') for path in client_paths), client_paths\n"
+      "assert not any(path.endswith('/tls/trust/add') or path.endswith('/applications/add-certificate') for path in client_paths), client_paths\n"
+      "assert client[1]['body']['label'] == 'saml2-sp-c demo SSF'\n"
+      "planned = mod.plan_for(files, 'https://localhost:8081', '', 'x')\n"
+      "assert any(call['path'].endswith('/applications/issue-tls-client-certificate') for call in planned)\n"
+      "assert not any(call['path'].endswith('/users/set-attribute') for call in planned)\n"
+      "assert any(call['path'].endswith('/users/set-attribute') for call in mod.plan_for(files, 'https://localhost:8081', 'saml-demo-user', 'x'))\n"
       "plain = mod.files_of(str(folder / 'saml.json'))\n"
-      "assert not any(call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(plain, 'https://localhost:8081', '', 'x'))\n"
+      "assert not any(call['path'].endswith('/applications/issue-tls-client-certificate') or call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(plain, 'https://localhost:8081', '', 'x'))\n"
       "off = folder / 'saml-signals-off.json'\n"
       "off.write_text(json.dumps({**raw, 'signals': False, 'ssf': {'transmitter': 'https://localhost:8081'}}))\n"
       "files = mod.files_of(str(off))\n"
@@ -2782,7 +2790,7 @@ static int test_configure_script(void) {
       "assert files.entity_id == 'http://localhost:3000/saml/metadata'\n"
       "import re\n"
       "def re_path(path):\n"
-      "    return re.search(r'/applications/add$|/roles/add-member|/tls/trust/add|/applications/add-certificate', path) is not None\n"
+      "    return re.search(r'/applications/add$|/roles/add-member|/applications/issue-tls-client-certificate|/tls/trust/add|/applications/add-certificate', path) is not None\n"
       "assert not any(re_path(call['path']) for call in mod.plan_for(files, 'https://localhost:8081', '', 'x'))\n"
       "bare = folder / 'saml-signals-off-no-tx.json'\n"
       "bare.write_text(json.dumps({**raw, 'signals': False, 'ssf': {}}))\n"
@@ -2794,7 +2802,10 @@ static int test_configure_script(void) {
       "except SystemExit as err:\n"
       "    assert 'signals must be true or false' in str(err)\n"
       "else:\n"
-      "    raise SystemExit('signals no was accepted')\n";
+      "    raise SystemExit('signals no was accepted')\n"
+      "assert mod.SP_CERT_CN == 'saml2-sp-c demo SP'\n"
+      "assert mod.SSF_CLIENT_LABEL == 'saml2-sp-c demo SSF'\n"
+      "assert 'localhost' not in mod.SP_CERT_CN and 'localhost' not in mod.SSF_CLIENT_LABEL\n";
   pid_t pid = fork();
   if (pid == 0) {
     execlp("python3", "python3", "-c", script, "scripts/configure_iya_sts.py", dir, (char*)NULL);
@@ -2967,6 +2978,98 @@ static int test_live_status(void) {
   return rc;
 }
 
+// The demo's protected pages. Signed out they are 401. Signed in, with no pep
+// section, the PEP is Unavailable, and that is a 403, never a 200.
+static int test_protected_pages(void) {
+  if (!demo_binary) return fail("the saml-demo path is required");
+  char dir[] = "/tmp/saml-pages-XXXXXX";
+  if (!mkdtemp(dir)) return fail("mkdtemp");
+  char path[256];
+  snprintf(path, sizeof path, "%s/saml.json", dir);
+  char* json = config_json("\"allowUnsolicited\":true", "");
+  FILE* file = fopen(path, "w");
+  if (!file) return fail("write");
+  fputs(json, file);
+  fclose(file);
+  free(json);
+  int port = free_port();
+  pid_t pid = fork();
+  if (pid == 0) {
+    char port_text[16];
+    snprintf(port_text, sizeof port_text, "%d", port);
+    setenv("PORT", port_text, 1);
+    setenv("SAML_CONFIG", path, 1);
+    unsetenv("PUBLIC_URL");
+    freopen("/dev/null", "w", stdout);
+    execl(demo_binary, demo_binary, (char*)NULL);
+    _exit(127);
+  }
+  int rc = 0;
+  char* health = NULL;
+  for (int i = 0; i < 100 && !(health && strstr(health, "\r\n\r\nok")); i++) {
+    free(health);
+    usleep(100000);
+    health = demo_request(port, "GET", "/healthz", "", "");
+  }
+  if (!health || !strstr(health, "\r\n\r\nok")) rc = fail("the demo did not answer /healthz");
+  free(health);
+  const char* pages[] = {"/attribute-protected", "/orders/42"};
+  for (int i = 0; !rc && i < 2; i++) {
+    char* out = demo_request(port, "GET", pages[i], "", "");
+    if (!out || strncmp(out, "HTTP/1.1 401", 12) != 0) rc = fail(out ? out : pages[i]);
+    free(out);
+  }
+  if (!rc) {
+    char* out = demo_request(port, "GET", "/pep-status", "", "");
+    if (!out || strncmp(out, "HTTP/1.1 401", 12) != 0) rc = fail(out ? out : "/pep-status");
+    free(out);
+  }
+  char* xml = NULL;
+  char* reply = NULL;
+  if (!rc) {
+    ResponseOpt opt = {0};
+    opt.sign = 1;
+    xml = response_xml(opt);
+    char* encoded = b64((const unsigned char*)xml, strlen(xml));
+    char* escaped = uri_escape(encoded);
+    size_t cap = strlen(escaped) + 32;
+    char* form = malloc(cap);
+    snprintf(form, cap, "SAMLResponse=%s", escaped);
+    reply = demo_request(port, "POST", "/saml/acs", "Content-Type: application/x-www-form-urlencoded\r\n", form);
+    free(form);
+    free(escaped);
+    free(encoded);
+    if (!reply || strncmp(reply, "HTTP/1.1 303", 12) != 0) rc = fail(reply ? reply : "acs");
+  }
+  char sid[256] = "";
+  if (!rc) {
+    set_cookie_value(reply, "sid", sid, sizeof sid);
+    if (!sid[0]) rc = fail("no sid cookie");
+  }
+  if (!rc) {
+    char cookie[320];
+    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+    for (int i = 0; !rc && i < 2; i++) {
+      char* out = demo_request(port, "GET", pages[i], cookie, "");
+      if (!out || strncmp(out, "HTTP/1.1 403", 12) != 0) rc = fail(out ? out : pages[i]);
+      else if (!contains(out, "no pep section is configured")) rc = fail(out);
+      else if (!strcasestr(out, "content-security-policy: default-src 'none'")) rc = fail(out);
+      free(out);
+    }
+    char* home = rc ? NULL : demo_request(port, "GET", "/", cookie, "");
+    if (!rc && (!home || !contains(home, "href=\"/attribute-protected\"") || !contains(home, "href=\"/orders/42\""))) rc = fail(home ? home : "/");
+    free(home);
+  }
+  free(reply);
+  free(xml);
+  kill(pid, SIGTERM);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  unlink(path);
+  rmdir(dir);
+  return rc;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "test name required\n");
@@ -2975,6 +3078,7 @@ int main(int argc, char** argv) {
   if (init_keys() != 0) return 1;
   const char* name = argv[1];
   if (argc > 2) demo_binary = argv[2];
+  if (strcmp(name, "TestProtectedPagesAskThePep") == 0) return test_protected_pages();
   if (strcmp(name, "TestRefusesAConfigurationWithoutAKeyOrWithAnotherCertificate") == 0) return test_refuses_config();
   if (strcmp(name, "TestReadsTheIdentityProviderFromItsMetadata") == 0) return test_reads_idp() || test_plain_metadata() || test_plain_loopback() || test_whitespace_urls();
   if (strcmp(name, "TestWritesMetadataWithASignedRequestsKeyAndTheAcsOnAllThreeBindings") == 0) return test_metadata();

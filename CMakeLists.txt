@@ -64,8 +64,10 @@ set_target_properties(iya_saml PROPERTIES
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
   SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
-  # The installed shared library loads libiya_pep from its own directory.
-  # BUILD_RPATH stays CMake's, so ctest finds iya-pep under the FetchContent build tree.
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory. BUILD_RPATH stays CMake's, so ctest finds
+  # iya-pep under the FetchContent build tree.
   INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
@@ -146,7 +148,8 @@ set(SAML_CASES
   TestRefusesATransmitterWithoutPollDelivery
   TestStopWaitsForAnInFlightPoll
   TestConfigureScriptSignals
-  TestLiveStatusReportsTheSignInWithoutTokens)
+  TestLiveStatusReportsTheSignInWithoutTokens
+  TestProtectedPagesAskThePep)
 foreach(name ${SAML_CASES})
   add_test(NAME ${name} COMMAND saml_tests ${name} $<TARGET_FILE:saml-demo>)
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
@@ -165,6 +168,6 @@ set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
 add_executable(pep_tests tests/pep_tests.cpp)
 target_include_directories(pep_tests PRIVATE src)
 target_link_libraries(pep_tests PRIVATE iya_saml OpenSSL::Crypto)
-add_test(NAME TestEmbeddedPep COMMAND pep_tests $<TARGET_FILE:saml-demo>)
+add_test(NAME TestEmbeddedPep COMMAND pep_tests)
 set_tests_properties(TestEmbeddedPep PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 300)
 endif()

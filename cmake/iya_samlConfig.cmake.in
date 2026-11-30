@@ -11,3 +11,12 @@ find_dependency(iya_pep)
 
 include("${CMAKE_CURRENT_LIST_DIR}/iya_samlTargets.cmake")
 check_required_components(iya_saml)
+
+# lib/cmake/iya_saml -> the library directory. A shared consumer links
+# libiya_pep as well as libiya_saml; both are installed there. The link
+# line has to carry that directory or the loader does not find libiya_pep.
+get_filename_component(_IYA_SAML_LIBDIR "${CMAKE_CURRENT_LIST_DIR}/../../" ABSOLUTE)
+if(TARGET iya::saml)
+  set_property(TARGET iya::saml APPEND PROPERTY
+    INTERFACE_LINK_OPTIONS "-Wl,-rpath,${_IYA_SAML_LIBDIR}")
+endif()
