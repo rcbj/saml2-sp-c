@@ -3,11 +3,14 @@
 
 #pragma once
 
+#include "iya/pep.hpp"
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -66,7 +69,44 @@ struct SamlLogin {
   bool encrypted = false;
   std::string response_id;
   std::string assertion_id;
+
+  // The first non-empty username-shaped attribute, or empty.
+  std::string username() const;
 };
+
+// A local sign-in the Shared Signals receiver can end, and decide_session can see.
+struct SessionRecord {
+  std::string local_id;
+  std::string person;
+  std::string email;
+  std::string idp_session;
+  std::optional<std::chrono::system_clock::time_point> expires;
+};
+
+class SessionIndex {
+ public:
+  explicit SessionIndex(int max_entries = 100000);
+  void add(SessionRecord record);
+  void remove(const std::string& local_id);
+  // False when the id is missing or past its expiry. Does not drop the row.
+  bool contains(const std::string& local_id) const;
+  // The row, then dropped, including one that has already expired.
+  std::optional<SessionRecord> take(const std::string& local_id);
+  std::vector<std::string> by_person(const std::string& person) const;
+  std::vector<std::string> by_email(const std::string& email) const;
+  std::vector<std::string> by_idp_session(const std::string& idp_session) const;
+
+ private:
+  std::vector<std::string> find(const std::function<bool(const SessionRecord&)>& match) const;
+  void drop_locked(const std::string& local_id);
+  mutable std::mutex mu_;
+  mutable std::map<std::string, SessionRecord> sessions_;
+  mutable std::vector<std::string> order_;
+  int max_;
+};
+
+// The AuthZEN subject a sign-in is. The id is username() or the NameID.
+iya::pep::Subject subject_of(const SamlLogin& login);
 
 struct KeyPair {
   std::string private_key_pem;
@@ -120,6 +160,17 @@ class ServiceProvider {
   const std::string& certificate_pem() const;
   const std::string& private_key_pem() const;
   const std::string& idp_ca() const;
+  // Empty when the configuration has no pep section, or the PEP did not start.
+  std::shared_ptr<iya::pep::Pep> pep() const;
+  // A Permit is the only decision whose HTTP status is 200. This does not throw:
+  // a missing section and a failure of the PEP are Unavailable.
+  iya::pep::Decision decide(const SamlLogin& login, const iya::pep::Access& access) const;
+  // Deny "no signed-in session" when the index does not hold local_id, without asking the PEP.
+  iya::pep::Decision decide_session(const SessionIndex& sessions, const std::string& local_id, const SamlLogin& login,
+                                    const iya::pep::Access& access) const;
+  bool add_subjects() const;
+  const std::string& ssf_client_certificate() const;
+  const std::string& ssf_client_key() const;
 
  private:
   struct Impl;
@@ -157,6 +208,10 @@ struct ReceiverOptions {
   int max_events = 0;
   // level is "info", "warn", or "error". Empty prints the message.
   std::function<void(const std::string& level, const std::string& message)> log;
+  // Add Subject at sign-in and Remove Subject when the last one ends. Default on.
+  bool add_subjects = true;
+  // When set, and the PEP wants policy events, they ride this receiver's stream.
+  std::shared_ptr<iya::pep::Pep> pep;
 };
 
 class SignalsReceiver {
@@ -177,6 +232,10 @@ class SignalsReceiver {
   bool poll_once();
   std::string stream_id() const;
   std::vector<std::string> sessions_for_person(const std::string& person) const;
+  SessionIndex& sessions();
+  // The last Add/Remove Subject refusal or failure. Never fatal, never retried.
+  std::optional<std::string> subject_error() const;
+  const std::vector<std::string>& events_requested() const;
 
  private:
   struct Impl;

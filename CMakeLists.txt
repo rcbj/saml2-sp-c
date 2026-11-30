@@ -29,6 +29,15 @@ find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(ZLIB REQUIRED)
 
+# The embedded PEP is iya-pep, fetched at this commit. Its own suite stays off;
+# this tree's pep tests always run.
+include(FetchContent)
+FetchContent_Declare(iya_pep
+  GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+  GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
+set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+FetchContent_MakeAvailable(iya_pep)
+
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_saml
   src/failure.cpp
@@ -39,13 +48,14 @@ add_library(iya_saml
   src/protocol.cpp
   src/provider.cpp
   src/ssf.cpp
+  src/pep.cpp
   src/c_api.cpp)
 add_library(iya::saml ALIAS iya_saml)
 target_include_directories(iya_saml
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB)
+target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB iya::pep)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_saml PUBLIC cxx_std_17)
 set_target_properties(iya_saml PROPERTIES
@@ -53,7 +63,10 @@ set_target_properties(iya_saml PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # The installed shared library loads libiya_pep from its own directory.
+  # BUILD_RPATH stays CMake's, so ctest finds iya-pep under the FetchContent build tree.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_saml REQUIRED)
@@ -149,4 +162,9 @@ foreach(name ${TRUST_CASES})
 endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)
 set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
+add_executable(pep_tests tests/pep_tests.cpp)
+target_include_directories(pep_tests PRIVATE src)
+target_link_libraries(pep_tests PRIVATE iya_saml OpenSSL::Crypto)
+add_test(NAME TestEmbeddedPep COMMAND pep_tests $<TARGET_FILE:saml-demo>)
+set_tests_properties(TestEmbeddedPep PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 300)
 endif()
