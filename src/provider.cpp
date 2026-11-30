@@ -636,6 +636,7 @@ ServiceProvider ServiceProvider::create(const std::string& config_json, const st
   auto impl = std::make_unique<Impl>();
   impl->core.config = resolve_config(parsed, base_dir);
   impl->core.refresh();
+  attach_pep(impl->core);
   return ServiceProvider(std::move(impl));
 }
 
@@ -643,6 +644,7 @@ ServiceProvider ServiceProvider::from_file(const std::string& path, const std::m
   auto impl = std::make_unique<Impl>();
   impl->core.config = read_config_file(path, overrides);
   impl->core.refresh();
+  attach_pep(impl->core);
   return ServiceProvider(std::move(impl));
 }
 
@@ -764,8 +766,61 @@ int ServiceProvider::idp_certificate_count() const { return static_cast<int>(imp
 const std::string& ServiceProvider::certificate_pem() const { return impl->core.config.certificate_pem; }
 const std::string& ServiceProvider::private_key_pem() const { return impl->core.config.private_key_pem; }
 const std::string& ServiceProvider::idp_ca() const { return impl->core.config.idp_ca; }
+std::shared_ptr<iya::pep::Pep> ServiceProvider::pep() const { return impl->core.config.pep; }
+bool ServiceProvider::add_subjects() const { return impl->core.config.add_subjects; }
+const std::string& ServiceProvider::ssf_client_certificate() const { return impl->core.config.ssf_client_certificate; }
+const std::string& ServiceProvider::ssf_client_key() const { return impl->core.config.ssf_client_key; }
+
+iya::pep::Decision ServiceProvider::decide(const SamlLogin& login, const iya::pep::Access& access) const {
+  if (!impl->core.config.pep) return iya::pep::Decision::Unavailable("no pep section is configured");
+  try {
+    return impl->core.config.pep->Decide(subject_of(login), access);
+  } catch (const iya::pep::PepError& ex) {
+    return iya::pep::Decision::Unavailable(ex.message);
+  } catch (const std::exception& ex) {
+    return iya::pep::Decision::Unavailable(ex.what());
+  }
+}
+
+iya::pep::Decision ServiceProvider::decide_session(const SessionIndex& sessions, const std::string& local_id, const SamlLogin& login,
+                                                   const iya::pep::Access& access) const {
+  if (!sessions.contains(local_id)) return iya::pep::Decision::Deny("no signed-in session");
+  return decide(login, access);
+}
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits) { return make_key_pair(common_name, days, bits); }
+
+namespace {
+
+std::string sp_common_name(const std::string& common_name) {
+  std::string cn = trim_copy(common_name);
+  return cn.empty() ? "saml2-sp service provider" : cn;
+}
+
+// A URI the subjectAltName can carry: a scheme, no space, no comma (the
+// OpenSSL extension syntax splits on commas).
+bool san_uri_ok(const std::string& value) {
+  auto colon = value.find(':');
+  if (colon == std::string::npos || colon == 0) return false;
+  for (size_t i = 0; i < colon; ++i) {
+    char c = value[i];
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '+' && c != '-' && c != '.') return false;
+  }
+  if (!std::isalpha(static_cast<unsigned char>(value[0])) || colon + 1 >= value.size()) return false;
+  for (char c : value) {
+    if (static_cast<unsigned char>(c) <= 0x20 || c == ',' || static_cast<unsigned char>(c) >= 0x7f) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string service_provider_subject(const std::string& common_name) { return "CN=" + sp_common_name(common_name) + ", O=saml2-sp"; }
+
+KeyPair create_service_provider_key_pair(const std::string& common_name, const std::string& entity_id, int days, int bits) {
+  std::string entity = trim_copy(entity_id);
+  return make_key_pair(sp_common_name(common_name), days, bits, "saml2-sp", san_uri_ok(entity) ? entity : "");
+}
 
 KeyDestination key_destination(const std::string& config_path, const std::string& key, const std::string& cert, const std::string& common_name) {
   KeyDestination out;

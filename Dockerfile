@@ -2,7 +2,7 @@
 # The demo image below does not run it.
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/ does not
@@ -16,6 +16,8 @@ COPY scripts scripts
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 FROM build AS test
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 RUN ctest --test-dir build --output-on-failure
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_saml iya_saml IYA_SAML
@@ -24,7 +26,7 @@ FROM debian:bookworm-slim
 # python3 and openssl run scripts/configure_iya_sts.py inside this image, where
 # the saml2-sp command makes the keys and the metadata.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 libxml2 zlib1g ca-certificates openssl python3 \
+    libssl3 libxml2 zlib1g ca-certificates openssl python3 git \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/build/saml2-sp /usr/local/bin/saml2-sp

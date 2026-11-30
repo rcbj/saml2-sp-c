@@ -25,7 +25,8 @@ const char* kUsage =
     "  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
     "      A new RSA key and a self-signed certificate, written where the configuration's privateKey and\n"
     "      certificate point (or to --key and --cert). Refuses to replace existing files without --force.\n"
-    "      The common name defaults to the host of the configuration's entityId.\n"
+    "      The subject is CN=<--cn, or \"saml2-sp service provider\">, O=saml2-sp, with a URI subjectAltName of\n"
+    "      the configuration's entityId. It is never the entityId's host.\n"
     "\n"
     "  saml2-sp metadata --config <saml.json> [--out <file>] [--entity-id <url>] [--acs-url <url>]\n"
     "      This service provider's SAML metadata, from the configuration and its certificate. Written to\n"
@@ -85,22 +86,6 @@ bool exists(const fs::path& path) {
   return fs::exists(path, error);
 }
 
-std::string host_of(const std::string& entity) {
-  std::string rest = entity;
-  auto scheme = rest.find("://");
-  if (scheme != std::string::npos) rest = rest.substr(scheme + 3);
-  auto slash = rest.find('/');
-  if (slash != std::string::npos) rest = rest.substr(0, slash);
-  if (rest.empty()) return entity;
-  if (rest.front() == '[') {
-    auto end = rest.find(']');
-    if (end != std::string::npos) return rest.substr(1, end - 1);
-  }
-  auto colon = rest.rfind(':');
-  if (colon != std::string::npos && rest.find(':') == colon) return rest.substr(0, colon);
-  return rest;
-}
-
 std::string config_path_of(const iya::saml::Json& object, const std::string& config_path, const std::string& key) {
   const iya::saml::Json* value = object.find(key);
   if (!value || value->type != iya::saml::Json::Type::String || value->text.empty() || value->text.find("-----BEGIN ") != std::string::npos ||
@@ -118,19 +103,16 @@ int generate_keys(const Args& args) {
   std::string key = args.values.count("key") ? args.values.at("key") : "";
   std::string cert = args.values.count("cert") ? args.values.at("cert") : "";
   std::string cn = args.values.count("cn") ? args.values.at("cn") : "";
+  std::string entity;
   if (args.values.count("config")) {
     const std::string& config_path = args.values.at("config");
     iya::saml::Json parsed = iya::saml::parse_json(read_file(config_path));
     if (parsed.type != iya::saml::Json::Type::Object) throw std::runtime_error(config_path + " is not a JSON object");
     if (key.empty()) key = config_path_of(parsed, config_path, "privateKey");
     if (cert.empty()) cert = config_path_of(parsed, config_path, "certificate");
-    if (cn.empty()) {
-      std::string entity = parsed.str_or("entityId");
-      cn = entity.empty() ? "" : host_of(entity);
-    }
+    entity = parsed.str_or("entityId");
   }
   if (key.empty() || cert.empty()) throw std::runtime_error(std::string("generate-keys needs --config, or --key and --cert\n\n") + kUsage);
-  if (cn.empty()) cn = "saml2-sp service provider";
   key = fs::absolute(key).string();
   cert = fs::absolute(cert).string();
   if (!args.values.count("force") && (exists(key) || exists(cert))) {
@@ -160,12 +142,13 @@ int generate_keys(const Args& args) {
       throw std::runtime_error("--bits must be 2048, 3072 or 4096");
     }
   }
-  iya::saml::KeyPair pair = iya::saml::create_key_pair(cn, days, bits);
+  // Never the entityID's host: CN=localhost tells nobody which certificate this is.
+  iya::saml::KeyPair pair = iya::saml::create_service_provider_key_pair(cn, entity, days, bits);
   write_mode(key, pair.private_key_pem, 0600);
   write_mode(cert, pair.certificate_pem, 0644);
   std::printf("Wrote the private key  %s (mode 600)\n", key.c_str());
   std::printf("Wrote the certificate  %s\n", cert.c_str());
-  std::printf("  subject   CN=%s\n", cn.c_str());
+  std::printf("  subject   %s\n", iya::saml::service_provider_subject(cn).c_str());
   std::printf("  valid to  %s\n", pair.valid_to.c_str());
   std::printf("  sha256    %s\n", pair.fingerprint_sha256.c_str());
   return 0;

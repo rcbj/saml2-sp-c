@@ -59,6 +59,7 @@ typedef struct iya_saml_acs_result {
   char** attr_name;
   char** attr_values;
   char** attr_friendly;
+  long long authn_instant_ms; /* 0 when the assertion carried none */
 } iya_saml_acs_result;
 
 typedef struct iya_saml_event {
@@ -134,6 +135,69 @@ void iya_saml_receiver_stop(iya_saml_receiver* receiver);
 int iya_saml_receiver_poll(iya_saml_receiver* receiver, int* more, iya_saml_error* err);
 int iya_saml_receiver_stream_id(const iya_saml_receiver* receiver, char* buf, size_t cap);
 int iya_saml_receiver_sessions_for_person(const iya_saml_receiver* receiver, const char* person, char* buf, size_t cap);
+
+/* The Shared Signals receiver, with its TLS client identity, Add/Remove
+   Subject and the embedded PEP. tls_* NULL or "" are left out. add_subjects
+   is 1 (the default after iya_saml_receiver_options_init) or 0. pep_of is
+   the service provider whose PEP the stream serves, or NULL; it must outlive
+   the receiver. Refused when tls_key is that PEP's key. */
+typedef struct iya_saml_receiver_options {
+  const char* transmitter;
+  int poll_interval_ms;
+  const char* tls_ca;
+  const char* tls_cert;
+  const char* tls_key;
+  const char* description;
+  int add_subjects;
+  const iya_saml_sp* pep_of;
+} iya_saml_receiver_options;
+void iya_saml_receiver_options_init(iya_saml_receiver_options* options);
+iya_saml_receiver* iya_saml_receiver_create(const iya_saml_receiver_options* options, iya_saml_end_fn on_end, void* user,
+                                            iya_saml_log_fn log, void* log_user, iya_saml_error* err);
+/* The last Add/Remove Subject refusal or failure, or "" (returns its length). */
+int iya_saml_receiver_subject_error(const iya_saml_receiver* receiver, char* buf, size_t cap);
+/* Asks the transmitter for a verification event. state may be NULL. */
+int iya_saml_receiver_verify(iya_saml_receiver* receiver, const char* state, iya_saml_error* err);
+
+/* The SP's Shared Signals client identity (ssf.clientCertificate and
+   ssf.clientKey), "" when the configuration has none, and ssf.addSubjects. */
+const char* iya_saml_ssf_client_certificate(const iya_saml_sp* sp);
+const char* iya_saml_ssf_client_key(const iya_saml_sp* sp);
+int iya_saml_add_subjects(const iya_saml_sp* sp);
+
+/* The embedded PEP. The *_json members are JSON objects, or NULL for {}. */
+typedef struct iya_saml_access {
+  const char* action;
+  const char* resource_type;
+  const char* resource_id;
+  const char* resource_properties_json;
+  const char* action_properties_json;
+  const char* context_json;
+} iya_saml_access;
+
+/* kind is "permit", "deny" or "unavailable". A Permit is http_status 200 and
+   permit 1; everything else is 403. obligations_json is the Permit's
+   obligations as a JSON array of {id, type, properties}; free it with
+   iya_saml_decision_free. */
+typedef struct iya_saml_decision {
+  char kind[32];
+  char why[2048];
+  int http_status;
+  int permit;
+  char* obligations_json;
+} iya_saml_decision;
+
+/* login NULL is no signed-in session (a Deny). A missing pep section is
+   "unavailable" and does not fail the call; only bad arguments do. */
+int iya_saml_decide(const iya_saml_sp* sp, const iya_saml_acs_result* login, const iya_saml_access* access,
+                    iya_saml_decision* out, iya_saml_error* err);
+/* A Deny without asking when receiver does not track local_id. */
+int iya_saml_decide_session(const iya_saml_sp* sp, iya_saml_receiver* receiver, const char* local_id,
+                            const iya_saml_acs_result* login, const iya_saml_access* access, iya_saml_decision* out,
+                            iya_saml_error* err);
+void iya_saml_decision_free(iya_saml_decision* decision);
+/* The PEP's status as a JSON object ({} without a pep section). Holds no secret. */
+int iya_saml_pep_status(const iya_saml_sp* sp, char** json_out, iya_saml_error* err);
 
 void iya_saml_string_free(char* value);
 

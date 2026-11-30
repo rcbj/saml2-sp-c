@@ -146,7 +146,7 @@ std::string valid_to_text(X509* cert) {
   return replaced;
 }
 
-KeyPair make_key_pair(const std::string& common_name, int days, int bits) {
+KeyPair make_key_pair(const std::string& common_name, int days, int bits, const std::string& organization, const std::string& san_uri) {
   if (days <= 0) days = 1095;
   if (bits == 0) bits = 3072;
   EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
@@ -169,7 +169,10 @@ KeyPair make_key_pair(const std::string& common_name, int days, int bits) {
   X509_gmtime_adj(X509_getm_notBefore(cert.cert), -60);
   X509_gmtime_adj(X509_getm_notAfter(cert.cert), static_cast<long>(days) * 24L * 60L * 60L - 60L);
   X509_NAME* name = X509_get_subject_name(cert.cert);
-  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
+  X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_UTF8, reinterpret_cast<const unsigned char*>(common_name.c_str()), -1, -1, 0);
+  if (!organization.empty()) {
+    X509_NAME_add_entry_by_txt(name, "O", MBSTRING_UTF8, reinterpret_cast<const unsigned char*>(organization.c_str()), -1, -1, 0);
+  }
   X509_set_issuer_name(cert.cert, name);
   X509_set_pubkey(cert.cert, key.key);
   X509_EXTENSION* usage = nullptr;
@@ -185,6 +188,13 @@ KeyPair make_key_pair(const std::string& common_name, int days, int bits) {
   if (ext) {
     X509_add_ext(cert.cert, ext, -1);
     X509_EXTENSION_free(ext);
+  }
+  if (!san_uri.empty()) {
+    std::string value = "URI:" + san_uri;
+    X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, &v3, NID_subject_alt_name, value.c_str());
+    if (!san) throw Failure("config", "the certificate's subjectAltName could not be made from " + san_uri);
+    X509_add_ext(cert.cert, san, -1);
+    X509_EXTENSION_free(san);
   }
   X509_EXTENSION* bc = X509V3_EXT_conf_nid(nullptr, &v3, NID_basic_constraints, "critical,CA:FALSE");
   if (bc) {

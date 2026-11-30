@@ -120,7 +120,9 @@ std::string rsa_kind(EVP_PKEY* key);
 bool same_rsa_public(EVP_PKEY* key, X509* cert);
 std::string fingerprint_sha256(X509* cert);
 std::string valid_to_text(X509* cert);
-KeyPair make_key_pair(const std::string& common_name, int days, int bits);
+// organization and san_uri are left out when empty.
+KeyPair make_key_pair(const std::string& common_name, int days, int bits, const std::string& organization = "",
+                      const std::string& san_uri = "");
 
 std::string b64_encode(const unsigned char* data, size_t len);
 std::string b64_encode(const std::string& data);
@@ -212,6 +214,12 @@ struct ResolvedConfig {
   std::string idp_ca;
   std::string idp_entity_id;
   std::string name_id_format;
+  bool has_pep = false;
+  Json pep_section;
+  std::shared_ptr<iya::pep::Pep> pep;
+  std::string ssf_client_certificate;
+  std::string ssf_client_key;
+  bool add_subjects = true;
 };
 
 struct IdpInfo {
@@ -285,34 +293,18 @@ struct ArtifactResolveView {
 };
 ArtifactResolveView read_artifact_resolve(const std::string& xml, const std::string& cert_pem);
 
-struct SessionRecord {
-  std::string local_id;
-  std::string person;
-  std::string email;
-  std::string idp_session;
-  std::optional<std::chrono::system_clock::time_point> expires;
-};
-
-class SessionIndex {
- public:
-  explicit SessionIndex(int max_entries = 100000);
-  void add(SessionRecord record);
-  void remove(const std::string& local_id);
-  std::vector<std::string> by_person(const std::string& person) const;
-  std::vector<std::string> by_email(const std::string& email) const;
-  std::vector<std::string> by_idp_session(const std::string& idp_session) const;
-
- private:
-  std::vector<std::string> find(const std::function<bool(const SessionRecord&)>& match) const;
-  void drop_locked(const std::string& local_id);
-  mutable std::mutex mu_;
-  mutable std::map<std::string, SessionRecord> sessions_;
-  mutable std::vector<std::string> order_;
-  int max_;
-};
-
 SessionRecord tracked_from(const std::string& local_id, const SamlLogin& login, const std::string& subject_attribute,
                            std::optional<std::chrono::system_clock::time_point> expires);
+
+struct SpImpl;
+
+std::string expand_placeholder(std::string value);
+std::string material_text(const std::string& raw, const std::string& base, const std::string& what);
+void fill_pep_and_ssf(ResolvedConfig& out, const Json& config, const std::string& base);
+void attach_pep(SpImpl& sp);
+iya::pep::J to_pep_j(const Json& value);
+Json pep_status_json(const iya::pep::Pep* pep, bool configured, const std::string& load_error);
+std::string display_name(const SamlLogin& login);
 
 std::map<std::string, std::string> subject_of(const Json& sub_id, const std::string& issuer);
 std::string verify_compact_jws(const std::string& token, const std::vector<Json>& keys, Json& header_out, Json& payload_out);
@@ -329,6 +321,12 @@ struct SpImpl {
   bool loaded = false;
   void refresh();
   const IdpInfo& require_idp() const;
+};
+
+struct SubjectCall {
+  bool add = true;
+  std::string format;
+  std::string value;
 };
 
 struct Flight {
@@ -352,6 +350,12 @@ struct ReceiverImpl {
   int poll_interval_ms = 5000;
   int max_events = 50;
   std::function<void(const std::string& level, const std::string& message)> log;
+  bool add_subjects = true;
+  // Set only when the PEP wants policy events (local, or a central permit cache).
+  std::shared_ptr<iya::pep::Pep> pep;
+  std::vector<SubjectCall> subject_calls;
+  std::optional<std::string> subject_error;
+  std::optional<iya::pep::EventStream> pep_carried;
 
   mutable std::mutex mu;
   Json config;
