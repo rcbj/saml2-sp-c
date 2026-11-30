@@ -1,6 +1,6 @@
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (a `SamlLogin` from the ACS) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `eb8d751db27bb3b6d5bc244e2be7f57440a73209` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a SAML sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. It does not reverse-proxy anything: your application asks, and answers the request itself. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (a `SamlLogin` from the ACS) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `9050f9d652d465f3ec4d49af4bf5344376c20e5a` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a SAML sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. It does not reverse-proxy anything: your application asks, and answers the request itself. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
 The library always links `iya::pep`. The PEP is off unless `saml.json` has a `pep` object. A section that names no `mode` is `local`.
 
@@ -149,6 +149,7 @@ Add a `pep` object to `saml.json`. Anything else (`"pep": "local"`, a string, a 
 | `fallbackPollMs` | 300000 | `local`: the poll period while the stream carries the event, in case one is lost. |
 | `heartbeatIntervalMs` | 30000 | How often the PEP reports to iya-sts. |
 | `permitCacheMs` | 0 (off) | `central` only: reuse a Permit for this long, at most 60000. Refused in `local` mode. |
+| `permitCacheMaxEntries` | 10000 | `central`: the most Permits the cache holds; past it the least recently used is dropped. 1 to 1000000, refused outside that range. |
 | `supportedObligations` | `[]` | The obligation types your application discharges (see *Obligations*). |
 | `decisionRecords` | `true` | `local`: send each decision to iya-sts's audit log. |
 | `tlsCa` | `idpCa` | PEM trust anchors for iya-sts's TLS. |
@@ -297,6 +298,6 @@ does steps 2 to 6 through the management API (a bare `--pep` is `local`): the se
 
 ## See also
 
-- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `eb8d751db27bb3b6d5bc244e2be7f57440a73209`: the PEP's own API.
+- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `9050f9d652d465f3ec4d49af4bf5344376c20e5a`: the PEP's own API.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html), *An embedded PEP's application*.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.

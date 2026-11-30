@@ -1,0 +1,5 @@
+# SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+# SPDX-License-Identifier: MIT
+#
+# ThreadSanitizer suppressions for tests/tsan.sh. Empty on purpose: a race in
+# this repository is fixed, not suppressed.

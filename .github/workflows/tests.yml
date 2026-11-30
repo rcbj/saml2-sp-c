@@ -13,4 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: docker build --target test .
+      # ThreadSanitizer cannot map its shadow memory with 32 bits of mmap ASLR
+      # entropy (the runner's default); 28 is what it supports.
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
+      - run: docker build --target test --build-arg TSAN=required .

@@ -18,7 +18,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -50,11 +52,6 @@ int g_ssf_poll_ms = 0;
 std::string g_receiver_state = "not configured (no ssf block in the configuration file)";
 std::mutex g_live_mu;  // g_receiver_state and g_events
 std::vector<std::pair<std::string, std::string>> g_events;  // type and jti of each accepted event
-std::unique_ptr<iya::saml::ServiceProvider> g_sp;
-std::string g_sp_error;
-std::once_flag g_sp_once;
-std::unique_ptr<iya::saml::SignalsReceiver> g_receiver;
-std::thread g_receiver_thread;
 std::mutex g_sessions_mu;
 
 struct Held {
@@ -62,7 +59,17 @@ struct Held {
   std::chrono::system_clock::time_point expires;
 };
 
+// Declared before the service provider and the receiver, so it is destroyed
+// after them: the receiver's callbacks write it. main() stops the receiver
+// before it returns anyway; this order is the second line of defence.
 std::map<std::string, Held> g_sessions;
+std::unique_ptr<iya::saml::ServiceProvider> g_sp;
+std::string g_sp_error;
+std::once_flag g_sp_once;
+// Set once inside provider()'s call_once. A request thread reads it only
+// through receiver(), which goes through that call_once first.
+std::unique_ptr<iya::saml::SignalsReceiver> g_receiver;
+std::thread g_receiver_thread;
 
 constexpr auto kSession = std::chrono::hours(8);
 constexpr const char* kSessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
@@ -265,6 +272,21 @@ void configure(int argc, char** argv) {
   g_secure_cookies = parsed.scheme == "https" || host == "localhost" || host == "127.0.0.1";
 }
 
+// The local sessions whose person or email is the event subject's.
+std::vector<std::string> sessions_of_subject(const iya::saml::SessionIndex& index, const std::map<std::string, std::string>& subject) {
+  std::vector<std::string> out;
+  auto add = [&out](const std::vector<std::string>& ids) {
+    for (const std::string& id : ids) {
+      if (std::find(out.begin(), out.end(), id) == out.end()) out.push_back(id);
+    }
+  };
+  auto person = subject.find("person");
+  if (person != subject.end() && !person->second.empty()) add(index.by_person(person->second));
+  auto email = subject.find("email");
+  if (email != subject.end() && !email->second.empty()) add(index.by_email(email->second));
+  return out;
+}
+
 void start_receiver(iya::saml::ServiceProvider& sp) {
   if (sp.has_signals() && sp.signals() && !*sp.signals()) {
     set_state("not configured (signals are off)");
@@ -302,17 +324,19 @@ void start_receiver(iya::saml::ServiceProvider& sp) {
     }
     // The assertion's SessionIndex may be the assertion id rather than the
     // sign-on session the CAEP event names, so nothing matched and nothing was
-    // ended. This demo then ends its one local session. Demo code, not the library.
+    // ended. This demo then ends the sessions of the person the event is about:
+    // those whose person (iss_sub) or email matches the event's subject, and no
+    // one else's. An event that names neither ends nothing. Demo code, not the
+    // library.
     if (event.type != kSessionRevoked || event.ended) return;
-    std::string sid;
+    std::vector<std::string> ids = sessions_of_subject(built->sessions(), event.subject);
+    if (ids.empty()) return;
     {
       std::lock_guard<std::mutex> lock(g_sessions_mu);
-      if (g_sessions.size() != 1) return;
-      sid = g_sessions.begin()->first;
-      g_sessions.clear();
+      for (const std::string& id : ids) g_sessions.erase(id);
     }
-    built->untrack(sid);
-    std::printf("ssf: the assertion SessionIndex is not the CAEP session id; ended this demo's one session\n");
+    for (const std::string& id : ids) built->untrack(id);
+    std::printf("ssf: session-revoked did not name a tracked IdP session; ended %zu session(s) of the person it names\n", ids.size());
     std::fflush(stdout);
   });
   g_receiver_thread = std::thread([built] {
@@ -346,6 +370,13 @@ iya::saml::ServiceProvider* provider() {
     }
   });
   return g_sp.get();
+}
+
+// The receiver, or nullptr. Through provider()'s call_once, so a request
+// thread never reads g_receiver while another thread is setting it.
+iya::saml::SignalsReceiver* receiver() {
+  provider();
+  return g_receiver.get();
 }
 
 struct Request {
@@ -624,10 +655,13 @@ void handle(int fd, const Request& request) {
       if (login.session_not_on_or_after && *login.session_not_on_or_after < until) until = *login.session_not_on_or_after;
       iya::saml::SamlLogin tracked = login;
       {
+        // Tracked under the same lock as the insert, as logout untracks under
+        // it, so a sign-out racing the sign-in cannot leave a tracked session
+        // the table no longer holds.
         std::lock_guard<std::mutex> lock(g_sessions_mu);
         g_sessions[sid] = Held{std::move(login), until};
+        if (iya::saml::SignalsReceiver* signals = receiver()) signals->track(sid, tracked, until);
       }
-      if (g_receiver) g_receiver->track(sid, tracked, until);
       std::printf("signed in %s by %s (assertion %s)\n", tracked.name_id.c_str(), tracked.binding.c_str(), tracked.assertion_id.c_str());
       std::fflush(stdout);
       int max_age = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(until - std::chrono::system_clock::now()).count());
@@ -649,9 +683,10 @@ void handle(int fd, const Request& request) {
     auto cookies = cookies_of(request);
     std::string sid = cookies.count("sid") ? cookies["sid"] : "";
     if (!sid.empty()) {
+      iya::saml::SignalsReceiver* signals = receiver();
       std::lock_guard<std::mutex> lock(g_sessions_mu);
       g_sessions.erase(sid);
-      if (g_receiver) g_receiver->untrack(sid);
+      if (signals) signals->untrack(sid);
     }
     respond(fd, 303, "See Other", {{"set-cookie", cookie_header("sid", "", "/", 0, "Lax")}, {"location", "/"}}, "");
     return;
@@ -693,7 +728,7 @@ void handle(int fd, const Request& request) {
 #if IYA_SAML_PEP
     iya::pep::Access access = iya::pep::Access::Of(action, protected_type, protected_id);
     iya::pep::Decision decision = iya::pep::Decision::Unavailable(why);
-    if (g_receiver) decision = sp->decide_session(g_receiver->sessions(), sid, current.login, access);
+    if (iya::saml::SignalsReceiver* signals = receiver()) decision = sp->decide_session(signals->sessions(), sid, current.login, access);
     else if (sp->pep()) decision = sp->decide(current.login, access);
     permitted = decision.IsPermit();
     denied = decision.kind == iya::pep::DecisionKind::Deny;
@@ -758,10 +793,21 @@ void handle(int fd, const Request& request) {
   respond(fd, 404, "Not Found", {{"content-type", "text/plain"}}, "not found");
 }
 
-std::string read_headers(int fd) {
+// Each connection gets this long, in all, to send its request. Every recv and
+// send also times out (kIoTimeout, set on the socket), so a client that stops
+// sending, or stops reading, holds one worker for at most that long and the
+// others keep serving.
+constexpr auto kRequestDeadline = std::chrono::seconds(30);
+constexpr int kIoTimeoutSeconds = 10;
+constexpr int kWorkers = 8;
+constexpr size_t kMaxWaiting = 64;
+
+bool past(std::chrono::steady_clock::time_point deadline) { return std::chrono::steady_clock::now() > deadline; }
+
+std::string read_headers(int fd, std::chrono::steady_clock::time_point deadline) {
   std::string data;
   char buf[1024];
-  while (data.find("\r\n\r\n") == std::string::npos && data.size() < 65536) {
+  while (data.find("\r\n\r\n") == std::string::npos && data.size() < 65536 && !past(deadline)) {
     ssize_t n = ::recv(fd, buf, sizeof buf, 0);
     if (n <= 0) break;
     data.append(buf, static_cast<size_t>(n));
@@ -770,7 +816,8 @@ std::string read_headers(int fd) {
 }
 
 void serve(int fd) {
-  std::string incoming = read_headers(fd);
+  auto deadline = std::chrono::steady_clock::now() + kRequestDeadline;
+  std::string incoming = read_headers(fd, deadline);
   auto split = incoming.find("\r\n\r\n");
   if (split == std::string::npos) return;
   std::string head = incoming.substr(0, split);
@@ -803,7 +850,7 @@ void serve(int fd) {
   }
   if (length > 512 * 1024) length = 512 * 1024;
   request.body = rest.substr(0, std::min(rest.size(), length));
-  while (request.body.size() < length) {
+  while (request.body.size() < length && !past(deadline)) {
     char buf[4096];
     ssize_t n = ::recv(fd, buf, sizeof buf, 0);
     if (n <= 0) break;
@@ -841,6 +888,35 @@ int main(int argc, char** argv) {
   ::signal(SIGTERM, on_signal);
   std::printf("saml2-sp demo on port %d, configuration %s\n", g_port, g_config_path.c_str());
   std::fflush(stdout);
+  // A bounded pool serves the connections: kWorkers at once, kMaxWaiting
+  // more queued, and a 503 beyond that. One slow client no longer stops
+  // everybody, as it did when this loop served one connection at a time.
+  std::mutex queue_mu;
+  std::condition_variable queue_cv;
+  std::deque<int> waiting;
+  bool closing = false;
+  std::vector<std::thread> workers;
+  for (int i = 0; i < kWorkers; i++) {
+    workers.emplace_back([&] {
+      for (;;) {
+        int client = -1;
+        {
+          std::unique_lock<std::mutex> lock(queue_mu);
+          queue_cv.wait(lock, [&] { return closing || !waiting.empty(); });
+          if (waiting.empty()) return;
+          client = waiting.front();
+          waiting.pop_front();
+        }
+        try {
+          serve(client);
+        } catch (const std::exception& ex) {
+          std::printf("request failed: %s\n", ex.what());
+          std::fflush(stdout);
+        }
+        ::close(client);
+      }
+    });
+  }
   while (!g_stop) {
     fd_set fds;
     FD_ZERO(&fds);
@@ -851,11 +927,37 @@ int main(int argc, char** argv) {
     if (ready <= 0) continue;
     int client = accept(server, nullptr, nullptr);
     if (client < 0) continue;
-    serve(client);
-    ::close(client);
+    timeval io {};
+    io.tv_sec = kIoTimeoutSeconds;
+    setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &io, sizeof io);
+    setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &io, sizeof io);
+    bool queued = false;
+    {
+      std::lock_guard<std::mutex> lock(queue_mu);
+      if (waiting.size() < kMaxWaiting) {
+        waiting.push_back(client);
+        queued = true;
+      }
+    }
+    if (queued) {
+      queue_cv.notify_one();
+    } else {
+      respond(client, 503, "Service Unavailable", {{"content-type", "text/plain"}, {"retry-after", "1"}}, "busy");
+      ::close(client);
+    }
   }
+  ::close(server);
+  // Shutdown, in order: finish the requests (they read the receiver and the
+  // sessions), then stop the receiver and wait for its start thread, so no
+  // receiver callback runs once the session table is gone, then drop it.
+  {
+    std::lock_guard<std::mutex> lock(queue_mu);
+    closing = true;
+  }
+  queue_cv.notify_all();
+  for (std::thread& worker : workers) worker.join();
   if (g_receiver) g_receiver->stop();
   if (g_receiver_thread.joinable()) g_receiver_thread.join();
-  ::close(server);
+  g_receiver.reset();
   return 0;
 }

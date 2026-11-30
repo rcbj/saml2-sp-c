@@ -364,6 +364,13 @@ struct ReceiverImpl {
   // Set only when the PEP wants policy events (local, or a central permit cache).
   std::shared_ptr<iya::pep::Pep> pep;
 #endif
+  // Held across a track or untrack: the index change, the decision whether the
+  // person's last session ended, and queueing the Add/Remove Subject call are
+  // one step, so the calls are queued in the order the decisions were made. A
+  // track and an untrack of the same person on two threads used to interleave
+  // between the decision and the queueing and leave the transmitter's last
+  // word on that person as Remove while a session was still tracked.
+  std::mutex subjects_mu;
   std::vector<SubjectCall> subject_calls;
   std::optional<std::string> subject_error;
 #if IYA_SAML_PEP
@@ -382,6 +389,11 @@ struct ReceiverImpl {
   std::mutex sched;
   std::condition_variable cv;
   bool running = false;
+  // start() does its network calls outside sched. starting is set for that
+  // time, and stop() bumps epoch and waits for starting to clear, so a stop
+  // during a start wins: the start sees the epoch moved and does not run.
+  bool starting = false;
+  std::uint64_t epoch = 0;
   int inflight = 0;
   int next_delay_ms = 5000;
   std::shared_ptr<Flight> flight;
