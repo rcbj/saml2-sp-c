@@ -39,7 +39,7 @@ if(IYA_SAML_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG eb8d751db27bb3b6d5bc244e2be7f57440a73209)
+    GIT_TAG 9050f9d652d465f3ec4d49af4bf5344376c20e5a)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
   set(IYA_SAML_PEP_TARGET iya::pep)
@@ -162,7 +162,11 @@ set(SAML_CASES
   TestStopWaitsForAnInFlightPoll
   TestConfigureScriptSignals
   TestLiveStatusReportsTheSignInWithoutTokens
-  TestProtectedPagesAskThePep)
+  TestProtectedPagesAskThePep
+  concurrency_users_sign_in
+  concurrency_one_time_assertion
+  concurrency_demo_users
+  concurrency_demo_session_revoked)
 foreach(name ${SAML_CASES})
   add_test(NAME ${name} COMMAND saml_tests ${name} $<TARGET_FILE:saml-demo>)
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
@@ -174,6 +178,21 @@ set(TRUST_CASES
   TestConfigureWritesTheWholeChain)
 foreach(name ${TRUST_CASES})
   add_test(NAME ${name} COMMAND saml_trust_tests ${name})
+  set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
+endforeach()
+# The receiver and the session index under concurrency (tests/concurrency_tests.cpp),
+# in either build; the Docker test stage runs them under ThreadSanitizer too.
+add_executable(concurrency_tests tests/concurrency_tests.cpp)
+target_include_directories(concurrency_tests PRIVATE src)
+target_link_libraries(concurrency_tests PRIVATE iya_saml OpenSSL::Crypto Threads::Threads)
+set(CONCURRENCY_CASES
+  concurrency_ssf_subject_order
+  concurrency_ssf_stop_during_start
+  concurrency_ssf_poll_versus_stop
+  concurrency_ssf_revoked_one_person
+  concurrency_session_index)
+foreach(name ${CONCURRENCY_CASES})
+  add_test(NAME ${name} COMMAND concurrency_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)

@@ -455,34 +455,67 @@ std::vector<std::pair<std::string, std::string>> identifiers_of(const SessionRec
   return out;
 }
 
-void queue_subject(ReceiverImpl& receiver, SubjectCall call) {
+// Queues one Add/Remove Subject call. True when the queue was full and the
+// oldest waiting call was dropped; the caller logs that once it holds no lock.
+bool queue_subject(ReceiverImpl& receiver, SubjectCall call) {
   bool dropped = false;
-  {
-    std::lock_guard<std::mutex> lock(receiver.mu);
-    if (receiver.subject_calls.size() >= static_cast<size_t>(kMaxSubjectCalls)) {
-      receiver.subject_calls.erase(receiver.subject_calls.begin());
-      dropped = true;
-    }
-    receiver.subject_calls.push_back(std::move(call));
+  std::lock_guard<std::mutex> lock(receiver.mu);
+  if (receiver.subject_calls.size() >= static_cast<size_t>(kMaxSubjectCalls)) {
+    receiver.subject_calls.erase(receiver.subject_calls.begin());
+    dropped = true;
   }
+  receiver.subject_calls.push_back(std::move(call));
+  return dropped;
+}
+
+void note_dropped(ReceiverImpl& receiver, bool dropped) {
   if (dropped) {
     log_line(receiver, "warn", "ssf: too many Add/Remove Subject calls waiting for the transmitter; dropped the oldest");
   }
 }
 
-void forget(ReceiverImpl& receiver, const std::string& local_id) {
-  std::optional<SessionRecord> record = receiver.index.take(local_id);
-  if (!record) return;
-  if (!receiver.add_subjects) return;
-  for (const auto& id : identifiers_of(*record)) {
-    std::vector<std::string> others = id.first == "email" ? receiver.index.by_email(id.second) : receiver.index.by_person(id.second);
-    if (!others.empty()) continue;
-    SubjectCall call;
-    call.add = false;
-    call.format = id.first;
-    call.value = id.second;
-    queue_subject(receiver, std::move(call));
+// Adds the session and queues Add Subject for each of its identifiers, as one
+// step under subjects_mu (see ReceiverImpl::subjects_mu).
+void remember(ReceiverImpl& receiver, SessionRecord record) {
+  bool dropped = false;
+  {
+    std::lock_guard<std::mutex> subjects(receiver.subjects_mu);
+    std::vector<std::pair<std::string, std::string>> ids = identifiers_of(record);
+    receiver.index.add(std::move(record));
+    if (receiver.add_subjects) {
+      for (const auto& id : ids) {
+        SubjectCall call;
+        call.add = true;
+        call.format = id.first;
+        call.value = id.second;
+        dropped = queue_subject(receiver, std::move(call)) || dropped;
+      }
+    }
   }
+  note_dropped(receiver, dropped);
+}
+
+// Drops the session and, when it was the person's last, queues Remove Subject,
+// as one step under subjects_mu, so a track of the same person on another
+// thread is either before this (and this sees its session and removes nothing)
+// or after it (and its Add is queued after this Remove).
+void forget(ReceiverImpl& receiver, const std::string& local_id) {
+  bool dropped = false;
+  {
+    std::lock_guard<std::mutex> subjects(receiver.subjects_mu);
+    std::optional<SessionRecord> record = receiver.index.take(local_id);
+    if (!record || !receiver.add_subjects) return;
+    for (const auto& id : identifiers_of(*record)) {
+      std::vector<std::string> others = id.first == "email" ? receiver.index.by_email(id.second) : receiver.index.by_person(id.second);
+      if (!others.empty()) continue;
+      SubjectCall call;
+      call.add = false;
+      call.format = id.first;
+      call.value = id.second;
+      dropped = queue_subject(receiver, std::move(call)) || dropped;
+    }
+  }
+  note_dropped(receiver, dropped);
 }
 
 void note_subject_problem(ReceiverImpl& receiver, bool unexpected, const std::string& line) {
@@ -903,10 +936,29 @@ void ReceiverImpl::cycle() {
 }
 
 void ReceiverImpl::start() {
+  std::uint64_t mine = 0;
   {
-    std::lock_guard<std::mutex> lock(sched);
+    std::unique_lock<std::mutex> lock(sched);
+    // One start at a time. A second waits for the first and returns when it
+    // left the receiver running.
+    cv.wait(lock, [this] { return !starting; });
     if (running) return;
+    starting = true;
+    mine = epoch;
   }
+  // Clears starting however this start ends, and wakes a stop waiting for it.
+  struct Starting {
+    ReceiverImpl& receiver;
+    ~Starting() {
+      std::lock_guard<std::mutex> lock(receiver.sched);
+      receiver.starting = false;
+      receiver.cv.notify_all();
+    }
+  } starting_guard{*this};
+  auto stopped = [this, mine] {
+    std::lock_guard<std::mutex> lock(sched);
+    return epoch != mine;
+  };
   Json discovered = discover_transmitter(*this);
   {
     std::lock_guard<std::mutex> lock(mu);
@@ -920,6 +972,7 @@ void ReceiverImpl::start() {
   std::string endpoint = delivery->str_or("endpoint_url");
   int delivered = 0;
   if (const Json* list = created.find("events_delivered"); list && list->type == Json::Type::Array) delivered = static_cast<int>(list->items.size());
+  if (stopped()) throw Failure("ssf", "stop() was called while the receiver was starting; it is not running");
 #if IYA_SAML_PEP
   bool have_carried = false;
   iya::pep::EventStream carried_state = iya::pep::EventStream::None;
@@ -950,6 +1003,9 @@ void ReceiverImpl::start() {
   }
   {
     std::lock_guard<std::mutex> lock(sched);
+    // stop() bumps the epoch and then waits for this start to end, so a stop
+    // that came while this start was talking to the transmitter wins here.
+    if (epoch != mine) throw Failure("ssf", "stop() was called while the receiver was starting; it is not running");
     if (running) return;
     running = true;
   }
@@ -977,8 +1033,12 @@ void ReceiverImpl::stop() {
   {
     std::unique_lock<std::mutex> lock(sched);
     running = false;
+    epoch++;
     cv.notify_all();
-    cv.wait(lock, [this] { return inflight == 0; });
+    // A start in progress finishes its calls, sees the epoch moved and does not
+    // run; a cycle in progress finishes its poll and does not schedule another.
+    // After this, nothing of the receiver's runs a callback until start() again.
+    cv.wait(lock, [this] { return inflight == 0 && !starting; });
     if (worker_started) {
       joined = std::move(worker);
       worker_started = false;
@@ -1066,16 +1126,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
 }
 
 void SignalsReceiver::track(const std::string& local_id, const SamlLogin& login, std::optional<std::chrono::system_clock::time_point> expires) {
-  SessionRecord record = tracked_from(local_id, login, impl->core.subject_attribute, expires);
-  impl->core.index.add(record);
-  if (!impl->core.add_subjects) return;
-  for (const auto& id : identifiers_of(record)) {
-    SubjectCall call;
-    call.add = true;
-    call.format = id.first;
-    call.value = id.second;
-    queue_subject(impl->core, std::move(call));
-  }
+  remember(impl->core, tracked_from(local_id, login, impl->core.subject_attribute, expires));
 }
 
 void SignalsReceiver::untrack(const std::string& local_id) { forget(impl->core, local_id); }

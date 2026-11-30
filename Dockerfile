@@ -16,9 +16,19 @@ COPY scripts scripts
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 FROM build AS test
+# auto: tests/tsan.sh skips the ThreadSanitizer run out loud where this kernel
+# cannot run TSan (vm.mmap_rnd_bits above 28 inside docker build). CI lowers
+# that sysctl and passes TSAN=required, so CI never skips it.
+ARG TSAN=auto
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 RUN ctest --test-dir build --output-on-failure
+# The same suite built with ThreadSanitizer, the concurrency_* tests among it.
+RUN cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+      "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
+      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
+ && cmake --build build-tsan -j \
+ && TSAN=$TSAN sh tests/tsan.sh build-tsan
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_saml iya_saml IYA_SAML
 # The library without the embedded PEP (-DIYA_SAML_PEP=OFF): iya-pep-c is not
