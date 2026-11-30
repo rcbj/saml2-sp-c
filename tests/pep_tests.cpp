@@ -11,10 +11,13 @@
 // Every stub binds 127.0.0.1 on a port the kernel picks.
 
 #include "iya/saml.hpp"
+#include "iya_saml.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <openssl/bn.h>
 #include <openssl/evp.h>
+#include <openssl/x509v3.h>
 #include <openssl/pem.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -25,6 +28,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -53,6 +57,9 @@ void expect(bool ok, const std::string& what) {
 }
 
 bool has(const std::string& text, const std::string& needle) { return text.find(needle) != std::string::npos; }
+
+std::string text_of(const iya::pep::J* value) { return value && value->type == iya::pep::JType::String ? value->s : ""; }
+std::string text_of_j(const iya::pep::J* value) { return text_of(value); }
 
 // ---------------------------------------------------------------------------
 // A small HTTP/1.1 server: one request per connection.
@@ -361,6 +368,7 @@ struct Pdp {
   int policy_gets = 0;
   int evaluations = 0;
   int registrations = 0;
+  std::string catalogue_rows = "[]";
   // The central evaluation answer: status and body.
   int eval_status = 200;
   std::string eval_body = "{\"decision\":true}";
@@ -378,7 +386,7 @@ struct Pdp {
     }
     if (request.path == "/xacml/pep/heartbeat") return json_text(200, "{\"acknowledged\":true,\"current\":true}");
     if (request.path == "/xacml/pep/authzen-catalogue") {
-      return json_text(200, "{\"syncToken\":\"c1\",\"rows\":[],\"settings\":{\"obligationsProfile\":false}}");
+      return json_text(200, "{\"syncToken\":\"c1\",\"rows\":" + catalogue_rows + ",\"settings\":{\"obligationsProfile\":false}}");
     }
     if (request.path == "/xacml/pep/policies") {
       policy_gets++;
@@ -655,9 +663,97 @@ void test_central_mode() {
 // The Shared Signals receiver's part.
 // ---------------------------------------------------------------------------
 
+// The transmitter's SET signing key (RS256) and its JWK.
+EVP_PKEY* g_tx_key = nullptr;
+EVP_PKEY* g_other_key = nullptr;
+
+EVP_PKEY* load_key(const std::string& pem) {
+  BIO* bio = BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size()));
+  EVP_PKEY* key = PEM_read_bio_PrivateKey(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  return key;
+}
+
+std::string b64url(const std::string& raw) {
+  static const char* table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  std::string out;
+  size_t i = 0;
+  for (; i + 2 < raw.size(); i += 3) {
+    unsigned v = (static_cast<unsigned char>(raw[i]) << 16) | (static_cast<unsigned char>(raw[i + 1]) << 8) | static_cast<unsigned char>(raw[i + 2]);
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+    out += table[(v >> 6) & 63];
+    out += table[v & 63];
+  }
+  if (i + 1 == raw.size()) {
+    unsigned v = static_cast<unsigned char>(raw[i]) << 16;
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+  } else if (i + 2 == raw.size()) {
+    unsigned v = (static_cast<unsigned char>(raw[i]) << 16) | (static_cast<unsigned char>(raw[i + 1]) << 8);
+    out += table[(v >> 18) & 63];
+    out += table[(v >> 12) & 63];
+    out += table[(v >> 6) & 63];
+  }
+  return out;
+}
+
+std::string bn_bytes(EVP_PKEY* key, const char* name) {
+  BIGNUM* bn = nullptr;
+  if (EVP_PKEY_get_bn_param(key, name, &bn) != 1) return "";
+  std::string out(static_cast<size_t>(BN_num_bytes(bn)), '\0');
+  BN_bn2bin(bn, reinterpret_cast<unsigned char*>(out.data()));
+  BN_free(bn);
+  return out;
+}
+
+std::string jwk_of(EVP_PKEY* key) {
+  return "{\"kty\":\"RSA\",\"n\":\"" + b64url(bn_bytes(key, "n")) + "\",\"e\":\"" + b64url(bn_bytes(key, "e")) +
+         "\",\"kid\":\"k1\",\"alg\":\"RS256\",\"use\":\"sig\"}";
+}
+
+std::string sign_set(const J& payload, EVP_PKEY* key) {
+  std::string signing = b64url("{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"secevent+jwt\"}") + "." + b64url(iya::pep::Stringify(payload));
+  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
+  size_t len = 0;
+  EVP_DigestSignInit(ctx, nullptr, EVP_sha256(), nullptr, key);
+  EVP_DigestSignUpdate(ctx, signing.data(), signing.size());
+  EVP_DigestSignFinal(ctx, nullptr, &len);
+  std::string sig(len, '\0');
+  EVP_DigestSignFinal(ctx, reinterpret_cast<unsigned char*>(sig.data()), &len);
+  sig.resize(len);
+  EVP_MD_CTX_free(ctx);
+  return signing + "." + b64url(sig);
+}
+
 struct Transmitter {
   std::mutex mu;
   std::string url;
+  bool verification = true;
+  int poll_status = 200;
+  std::vector<J> verifications;
+  std::vector<std::pair<std::string, std::string>> queue;
+  std::vector<std::string> acked;
+  int set_count = 0;
+
+  // A SET of one event, on this transmitter's key unless another is given.
+  std::string put_set(const std::string& type, const J& subject, const J& body, EVP_PKEY* key = nullptr) {
+    std::lock_guard<std::mutex> lock(mu);
+    std::string jti = "set-" + std::to_string(++set_count);
+    J event = body.type == JType::Object ? body : J::obj();
+    event.set("event_timestamp", J::integer(1));
+    J events = J::obj();
+    events.set(type, event);
+    J payload = J::obj();
+    payload.set("iss", J::str(url));
+    payload.set("aud", J::str(kSp));
+    payload.set("jti", J::str(jti));
+    payload.set("iat", J::integer(1));
+    payload.set("sub_id", subject);
+    payload.set("events", events);
+    queue.emplace_back(jti, sign_set(payload, key ? key : g_tx_key));
+    return jti;
+  }
   bool subject_endpoints = true;
   bool refuse_subjects = false;
   J streams = J::arr();
@@ -675,13 +771,18 @@ struct Transmitter {
       J methods = J::arr();
       methods.a.push_back(J::str("urn:ietf:rfc:8936"));
       body.set("delivery_methods_supported", methods);
+      if (verification) body.set("verification_endpoint", J::str(url + "/ssf/verify"));
       if (subject_endpoints) {
         body.set("add_subject_endpoint", J::str(url + "/ssf/subjects/add"));
         body.set("remove_subject_endpoint", J::str(url + "/ssf/subjects/remove"));
       }
       return json_reply(200, body);
     }
-    if (request.path == "/jwks") return json_text(200, "{\"keys\":[]}");
+    if (request.path == "/jwks") return json_text(200, "{\"keys\":[" + jwk_of(g_tx_key) + "]}");
+    if (request.path == "/ssf/verify") {
+      verifications.push_back(iya::pep::Parse(request.body));
+      return json_text(204, "");
+    }
     if (request.path == "/ssf/stream" && request.method == "GET") return json_reply(200, streams);
     if (request.path == "/ssf/stream" && request.method == "POST") {
       J asked = iya::pep::Parse(request.body);
@@ -713,7 +814,38 @@ struct Transmitter {
       // No delivery member: the receiver keeps the one it listed.
       return json_reply(200, answer);
     }
-    if (request.path.compare(0, 10, "/ssf/poll/") == 0) return json_text(200, "{\"sets\":{},\"moreAvailable\":false}");
+    if (request.path.compare(0, 10, "/ssf/poll/") == 0) {
+      if (poll_status != 200) return json_text(poll_status, "{\"err\":\"unavailable\"}");
+      J asked = request.body.empty() ? J::obj() : iya::pep::Parse(request.body);
+      if (const J* ack = asked.find("ack")) {
+        for (const J& item : ack->a) {
+          acked.push_back(item.s);
+          for (size_t i = 0; i < queue.size(); i++) {
+            if (queue[i].first == item.s) {
+              queue.erase(queue.begin() + static_cast<long>(i));
+              break;
+            }
+          }
+        }
+      }
+      if (const J* errs = asked.find("setErrs")) {
+        for (const auto& member : errs->o) {
+          acked.push_back(member.first);
+          for (size_t i = 0; i < queue.size(); i++) {
+            if (queue[i].first == member.first) {
+              queue.erase(queue.begin() + static_cast<long>(i));
+              break;
+            }
+          }
+        }
+      }
+      J sets = J::obj();
+      for (const auto& item : queue) sets.set(item.first, J::str(item.second));
+      J body = J::obj();
+      body.set("sets", sets);
+      body.set("moreAvailable", J::boolean(false));
+      return json_reply(200, body);
+    }
     if (request.path == "/ssf/subjects/add" || request.path == "/ssf/subjects/remove") {
       J body = iya::pep::Parse(request.body);
       body.set("_path", J::str(request.path));
@@ -919,6 +1051,509 @@ void test_subject_refusal_does_not_fail_the_receiver() {
 }
 
 // ---------------------------------------------------------------------------
+// The rest of the Rust port's pep_test.rs, sp_test.rs's receiver identity,
+// ssf_test.rs's Add/Remove Subject, verification, the SP certificate and the
+// C API.
+// ---------------------------------------------------------------------------
+
+void test_from_file_keeps_the_pep_section() {
+  Pdp pdp;
+  Stub server([&](const Request& request) { return pdp.serve(request); });
+  std::string dir = g_dir + "/from-file";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream key(dir + "/pep-key.pem");
+    key << ec_pkcs8();
+  }
+  J section = pep_section("file:pep-key.pem", server.url(), "central");
+  section.set("name", J::str("pep-demo"));
+  {
+    std::ofstream config(dir + "/saml.json");
+    config << config_with(with_pep(section));
+  }
+  iya::saml::ServiceProvider sp = iya::saml::ServiceProvider::from_file(dir + "/saml.json");
+  expect(sp.pep() != nullptr, "from_file builds the configuration file's PEP");
+  if (!sp.pep()) return;
+  expect(sp.pep()->Config().name == "pep-demo", "with the file's name");
+  expect(sp.pep()->Config().assertion_key == dir + "/pep-key.pem", "the key is relative to the file's directory: " + sp.pep()->Config().assertion_key);
+  expect(sp.pep()->GetStatus().running, "and starts it");
+  expect(wait_for(
+             [&] {
+               std::lock_guard<std::mutex> lock(pdp.mu);
+               return pdp.registrations >= 1;
+             },
+             10),
+         "the PEP registered");
+  sp.pep()->Stop();
+}
+
+void test_bad_sections() {
+  std::string key = write_file("bad.pem", ec_pkcs8());
+  struct Bad {
+    J section;
+    const char* says;
+  };
+  J bad_mode = pep_section(key, "http://127.0.0.1:9");
+  bad_mode.set("mode", J::str("remote"));
+  J misspelt = pep_section(key, "http://127.0.0.1:9");
+  misspelt.set("polIntervalMs", J::integer(1));
+  J keyless = pep_section(key, "http://127.0.0.1:9");
+  keyless.erase("assertionKey");
+  J missing = pep_section("/nowhere.pem", "http://127.0.0.1:9");
+  for (const Bad& bad : {Bad{bad_mode, "pep.mode"}, Bad{misspelt, "polIntervalMs"}, Bad{keyless, "assertionKey"}, Bad{missing, "could not be read"}}) {
+    std::string error = create_error(config_with(with_pep(bad.section)));
+    expect(has(error, bad.says), std::string("a bad section names ") + bad.says + ": " + error);
+  }
+  std::string error = create_error(config_with(with_pep(pep_section(key, "")), "urn:example:idp"));
+  expect(has(error, "name the service in pep.pdpUrl"), "an IdP that is not iya-sts gives no pdpUrl: " + error);
+  J null_section = J::obj();
+  null_section.set("pep", J::nul());
+  expect(iya::saml::ServiceProvider::create(config_with(null_section), g_dir).pep() == nullptr, "pep null is no PEP");
+}
+
+iya::saml::SamlLogin alice() {
+  iya::saml::SamlLogin login = login_of("_transient-alice");
+  login.attributes["uid"] = {"alice"};
+  login.attributes["urn:oid:0.9.2342.19200300.100.1.3"] = {"alice@example.com"};
+  login.attribute_friendly_names["urn:oid:0.9.2342.19200300.100.1.3"] = "mail";
+  login.attributes["urn:oid:1.3.6.1.4.1.5923.1.1.1.7"] = {"staff", "legal"};
+  login.attribute_friendly_names["urn:oid:1.3.6.1.4.1.5923.1.1.1.7"] = "groups-oid";
+  login.authn_context_class_ref = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
+  login.authn_instant = at_seconds(1760000000);
+  return login;
+}
+
+void test_decide_sends_the_declared_claims_only() {
+  Pdp pdp;
+  pdp.catalogue_rows =
+      "[{\"object\":\"subject\",\"property\":\"acr\",\"attributeId\":\"urn:example:acr\"},"
+      "{\"object\":\"subject\",\"property\":\"mail\",\"attributeId\":\"urn:example:mail\"}]";
+  Stub server([&](const Request& request) { return pdp.serve(request); });
+  std::string key = write_file("declared.pem", ec_pkcs8());
+  iya::saml::ServiceProvider sp = iya::saml::ServiceProvider::create(config_with(with_pep(pep_section(key, server.url(), "central"))), g_dir);
+  wait_for([&] { return !sp.pep()->GetStatus().catalogue_token.empty(); }, 10);
+  iya::pep::Access access = iya::pep::Access::Of("read", "order", "42");
+  expect(sp.decide(alice(), access).IsPermit(), "central true is a Permit");
+  std::string body;
+  {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    body = pdp.evaluation_bodies.empty() ? "" : pdp.evaluation_bodies.front();
+  }
+  J sent = body.empty() ? J::obj() : iya::pep::Parse(body);
+  const J* subject = sent.find("subject");
+  const J* properties = subject ? subject->find("properties") : nullptr;
+  expect(subject && text_of_j(subject->find("type")) == "user" && text_of_j(subject->find("id")) == "alice", "the subject is alice, a user: " + body);
+  expect(properties && properties->o.size() == 2 && properties->find("acr") && properties->find("mail") &&
+             properties->find("mail")->s == "alice@example.com",
+         "only the declared acr and mail are sent: " + body);
+  const J* resource = sent.find("resource");
+  expect(resource && text_of_j(resource->find("type")) == "order" && text_of_j(resource->find("id")) == "42", "the resource is order 42");
+  const J* context = sent.find("context");
+  expect(context && text_of_j(context->find("application")) == kSp, "context.application is the SP's entityID");
+
+  iya::saml::SessionIndex index;
+  int before = 0;
+  {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    before = pdp.evaluations;
+  }
+  expect(sp.decide_session(index, "L1", alice(), access).kind == iya::pep::DecisionKind::Deny, "untracked: a Deny");
+  iya::saml::SessionRecord record;
+  record.local_id = "L1";
+  record.person = "alice";
+  index.add(record);
+  expect(sp.decide_session(index, "L1", alice(), access).IsPermit(), "tracked: asked");
+  index.remove("L1");
+  expect(sp.decide_session(index, "L1", alice(), access).kind == iya::pep::DecisionKind::Deny, "removed: a Deny");
+  record.local_id = "L2";
+  record.expires = at_seconds(1);
+  index.add(record);
+  expect(sp.decide_session(index, "L2", alice(), access).kind == iya::pep::DecisionKind::Deny, "expired: a Deny");
+  {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    expect(pdp.evaluations == before + 1, "only the tracked session was asked about");
+  }
+  sp.pep()->Stop();
+}
+
+void test_the_receiver_hands_the_policy_event_to_the_pep() {
+  Pdp pdp;
+  Stub server([&](const Request& request) { return pdp.serve(request); });
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  std::string key = write_file("event.pem", ec_pkcs8());
+  J section = pep_section(key, server.url(), "central");
+  section.set("permitCacheMs", J::integer(30000));
+  iya::saml::ServiceProvider sp = iya::saml::ServiceProvider::create(config_with(with_pep(section)), g_dir);
+  iya::saml::SignalsReceiver without = iya::saml::SignalsReceiver::create(receiver_options(tx.url));
+  expect(!has_event(without.events_requested(), iya::pep::kPoliciesChangedEvent), "no PEP, no policy event asked for");
+  iya::saml::ReceiverOptions options = receiver_options(tx.url);
+  options.pep = sp.pep();
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  expect(has_event(receiver.events_requested(), iya::pep::kPoliciesChangedEvent) && receiver.events_requested().size() > 1,
+         "the policy event is asked for beside the CAEP and RISC events");
+  iya::pep::Access access = iya::pep::Access::Of("read", "order", "42");
+  auto evaluations = [&] {
+    std::lock_guard<std::mutex> lock(pdp.mu);
+    return pdp.evaluations;
+  };
+  expect(sp.decide(alice(), access).IsPermit() && sp.decide(alice(), access).IsPermit(), "two Permits");
+  expect(evaluations() == 1, "the second came from the Permit cache");
+  receiver.start();
+  receiver.stop();
+  J subject = J::obj();
+  subject.set("format", J::str("opaque"));
+  subject.set("id", J::str(kSp));
+  J body = J::obj();
+  body.set("pep", J::str("pep-saml-test"));
+  J changed = J::arr();
+  changed.a.push_back(J::str("policies"));
+  body.set("changed", changed);
+  tx.put_set(iya::pep::kPoliciesChangedEvent, subject, body, g_other_key);
+  try {
+    receiver.poll_once();
+  } catch (const std::exception&) {
+  }
+  expect(sp.decide(alice(), access).IsPermit() && evaluations() == 1, "an event signed by another key changes nothing");
+  tx.put_set(iya::pep::kPoliciesChangedEvent, subject, body);
+  receiver.poll_once();
+  expect(sp.pep()->GetStatus().events_received >= 1, "the verified event reached the PEP");
+  expect(sp.decide(alice(), access).IsPermit() && evaluations() == 2, "the event cleared the Permit cache");
+  sp.pep()->Stop();
+}
+
+void test_the_peps_stream_state_follows_the_polls() {
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  std::string key = write_file("polls.pem", ec_pkcs8());
+  auto pep = bare_pep(key, iya::pep::Mode::Central, 30000);
+  iya::saml::ReceiverOptions options = receiver_options(tx.url);
+  options.pep = pep;
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  expect(pep->GetStatus().event_stream == iya::pep::EventStream::Requested, "started: requested");
+  {
+    std::lock_guard<std::mutex> lock(tx.mu);
+    tx.poll_status = 503;
+  }
+  bool failed = false;
+  try {
+    receiver.poll_once();
+  } catch (const std::exception&) {
+    failed = true;
+  }
+  expect(failed, "a 503 poll fails");
+  expect(pep->GetStatus().event_stream == iya::pep::EventStream::Down, "a failed poll: down");
+  {
+    std::lock_guard<std::mutex> lock(tx.mu);
+    tx.poll_status = 200;
+  }
+  receiver.poll_once();
+  expect(pep->GetStatus().event_stream == iya::pep::EventStream::Requested, "a good poll: what the stream carries");
+  receiver.stop();
+  expect(pep->GetStatus().event_stream == iya::pep::EventStream::Down, "stopped: down");
+}
+
+void test_the_receivers_own_tls_client_identity() {
+  iya::saml::ServiceProvider plain = iya::saml::ServiceProvider::create(config_with(J::obj()), g_dir);
+  expect(plain.ssf_client_certificate().empty() && plain.ssf_client_key().empty(), "no ssf client: the SP key pair is used");
+  iya::saml::KeyPair issued = iya::saml::create_key_pair("realm-issued", 30, 2048);
+  std::string dir = g_dir + "/ssf-client";
+  std::filesystem::create_directories(dir + "/generated");
+  {
+    std::ofstream(dir + "/generated/ssf-client.crt") << issued.certificate_pem;
+    std::ofstream(dir + "/generated/ssf-client.key") << issued.private_key_pem;
+  }
+  auto with = [&](const J& ssf) {
+    J extra = J::obj();
+    extra.set("idpCa", J::str(issued.certificate_pem));
+    extra.set("ssf", ssf);
+    return config_with(extra);
+  };
+  auto ssf_of = [](const char* cert, const char* key) {
+    J ssf = J::obj();
+    ssf.set("transmitter", J::str("https://idp.test"));
+    if (cert) ssf.set("clientCertificate", J::str(cert));
+    if (key) ssf.set("clientKey", J::str(key));
+    return ssf;
+  };
+  iya::saml::ServiceProvider separate =
+      iya::saml::ServiceProvider::create(with(ssf_of("generated/ssf-client.crt", "file:generated/ssf-client.key")), dir);
+  expect(separate.ssf_client_certificate() == issued.certificate_pem, "the receiver presents the realm-issued certificate");
+  expect(has(separate.ssf_client_key(), "PRIVATE KEY") && separate.ssf_client_key() != separate.private_key_pem(), "with its own key");
+  expect(separate.idp_ca() == issued.certificate_pem, "idpCa still anchors the transmitter");
+  expect(separate.certificate_pem() == g_sp.certificate_pem, "the SAML key pair is untouched");
+  auto refused = [&](const J& ssf, const char* says) {
+    std::string error;
+    try {
+      iya::saml::ServiceProvider::create(with(ssf), dir);
+    } catch (const std::exception& ex) {
+      error = ex.what();
+    }
+    expect(has(error, says), std::string("refused with ") + says + ": " + error);
+  };
+  refused(ssf_of("generated/ssf-client.crt", nullptr), "go together");
+  refused(ssf_of(nullptr, "generated/ssf-client.key"), "go together");
+  refused(ssf_of("generated/missing.crt", "generated/ssf-client.key"), "ssf.clientCertificate is neither a PEM nor a readable file");
+  refused(ssf_of("generated/ssf-client.crt", "generated/ssf-client.crt"), "not a usable TLS client identity");
+  J number = ssf_of(nullptr, "generated/ssf-client.key");
+  number.set("clientCertificate", J::integer(7));
+  refused(number, "ssf.clientCertificate must be");
+}
+
+iya::saml::SamlLogin person(const std::string& sub, const std::string& mail) {
+  iya::saml::SamlLogin login = login_of(sub);
+  login.attributes["http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier"] = {sub};
+  if (!mail.empty()) login.attributes["mail"] = {mail};
+  return login;
+}
+
+std::vector<std::string> subject_calls(Transmitter& tx) {
+  std::vector<std::string> out;
+  for (const J& body : tx.subjects_copy()) {
+    const J* subject = body.find("subject");
+    std::string format = subject ? text_of_j(subject->find("format")) : "";
+    std::string value = format == "email" ? text_of_j(subject->find("email")) : format == "opaque" ? text_of_j(subject->find("id")) : subject ? text_of_j(subject->find("sub")) : "";
+    std::string verb = text_of_j(body.find("_path")) == "/ssf/subjects/add" ? "add" : "remove";
+    out.push_back(verb + " " + format + " " + value);
+  }
+  return out;
+}
+
+void test_sign_in_adds_and_the_last_sign_out_removes() {
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(receiver_options(tx.url));
+  receiver.start();
+  receiver.track("L1", person("urn:uuid:ada", "ada@example.com"));
+  receiver.track("L2", person("urn:uuid:ada", "ada@example.com"));
+  receiver.poll_once();
+  std::vector<std::string> calls = subject_calls(tx);
+  expect(calls.size() == 4 && calls[0] == "add iss_sub urn:uuid:ada" && calls[1] == "add email ada@example.com",
+         "each sign-in adds the person and the address: " + std::to_string(calls.size()));
+  receiver.untrack("L1");
+  receiver.poll_once();
+  expect(subject_calls(tx).size() == 4, "a sign-out with another session left removes nothing");
+  receiver.untrack("L2");
+  receiver.poll_once();
+  calls = subject_calls(tx);
+  expect(calls.size() == 6 && calls[4] == "remove iss_sub urn:uuid:ada" && calls[5] == "remove email ada@example.com",
+         "the last sign-out removes both");
+  for (const J& body : tx.subjects_copy()) {
+    bool add = text_of_j(body.find("_path")) == "/ssf/subjects/add";
+    const J* verified = body.find("verified");
+    expect(add ? (verified && verified->b) : verified == nullptr, "an add says verified true; a remove says nothing");
+    expect(text_of_j(body.find("stream_id")) == receiver.stream_id(), "on this stream");
+  }
+  receiver.stop();
+}
+
+void test_a_session_ended_by_an_event_removes_the_subject() {
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  std::vector<std::string> ended;
+  iya::saml::ReceiverOptions options = receiver_options(tx.url);
+  options.on_end_sessions = [&](const std::vector<std::string>& ids, iya::saml::SignalEvent&) { ended.insert(ended.end(), ids.begin(), ids.end()); };
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("L1", person("urn:uuid:bob", ""));
+  receiver.track("L2", person("urn:uuid:eve", ""));
+  receiver.poll_once();
+  J subject = J::obj();
+  subject.set("format", J::str("iss_sub"));
+  subject.set("iss", J::str(tx.url));
+  subject.set("sub", J::str("urn:uuid:bob"));
+  tx.put_set("https://schemas.openid.net/secevent/caep/event-type/session-revoked", subject, J::obj());
+  receiver.poll_once();
+  receiver.poll_once();
+  expect(ended.size() == 1 && ended[0] == "L1", "the event ended bob's session");
+  std::vector<std::string> calls = subject_calls(tx);
+  bool removed_bob = false;
+  bool removed_eve = false;
+  for (const std::string& call : calls) {
+    if (call == "remove iss_sub urn:uuid:bob") removed_bob = true;
+    if (call == "remove iss_sub urn:uuid:eve") removed_eve = true;
+  }
+  expect(removed_bob && !removed_eve, "bob, whose last session it was, is removed; eve is not");
+  receiver.stop();
+}
+
+void test_nothing_is_sent_without_the_endpoints() {
+  Transmitter tx;
+  tx.subject_endpoints = false;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  std::string key = write_file("no-endpoints.pem", ec_pkcs8());
+  iya::saml::ReceiverOptions options = receiver_options(tx.url);
+  options.pep = bare_pep(key, iya::pep::Mode::Local);
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("L1", person("urn:uuid:ada", "ada@example.com"));
+  receiver.poll_once();
+  receiver.untrack("L1");
+  receiver.poll_once();
+  expect(tx.subjects_copy().empty(), "no Add/Remove Subject endpoints: nothing is sent");
+  expect(!receiver.subject_error(), "and nothing is reported");
+  receiver.stop();
+}
+
+void test_verify() {
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  iya::saml::SignalsReceiver receiver = iya::saml::SignalsReceiver::create(receiver_options(tx.url));
+  std::string early;
+  try {
+    receiver.verify("x");
+  } catch (const std::exception& ex) {
+    early = ex.what();
+  }
+  expect(!early.empty(), "verify before start is refused");
+  receiver.start();
+  receiver.verify("state-1");
+  {
+    std::lock_guard<std::mutex> lock(tx.mu);
+    expect(tx.verifications.size() == 1 && text_of_j(tx.verifications[0].find("stream_id")) == receiver.stream_id() &&
+               text_of_j(tx.verifications[0].find("state")) == "state-1",
+           "verify posts the stream id and the state");
+  }
+  receiver.stop();
+  Transmitter none;
+  none.verification = false;
+  Stub none_server([&](const Request& request) { return none.serve(request); });
+  none.url = none_server.url();
+  iya::saml::SignalsReceiver quiet = iya::saml::SignalsReceiver::create(receiver_options(none.url));
+  quiet.start();
+  std::string error;
+  try {
+    quiet.verify();
+  } catch (const std::exception& ex) {
+    error = ex.what();
+  }
+  expect(has(error, "no verification_endpoint"), "no verification endpoint is an error: " + error);
+  quiet.stop();
+}
+
+std::string name_entry(X509_NAME* name, int nid) {
+  int at = X509_NAME_get_index_by_NID(name, nid, -1);
+  if (at < 0) return "";
+  ASN1_STRING* data = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(name, at));
+  return std::string(reinterpret_cast<const char*>(ASN1_STRING_get0_data(data)), static_cast<size_t>(ASN1_STRING_length(data)));
+}
+
+void test_the_sp_certificate_names_the_demo_and_its_entity_id() {
+  iya::saml::KeyPair pair = iya::saml::create_service_provider_key_pair("saml2-sp-c demo SP", "http://localhost:3000/saml/metadata", 1, 2048);
+  BIO* bio = BIO_new_mem_buf(pair.certificate_pem.data(), static_cast<int>(pair.certificate_pem.size()));
+  X509* cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  expect(cert != nullptr, "a certificate");
+  if (!cert) return;
+  X509_NAME* subject = X509_get_subject_name(cert);
+  expect(name_entry(subject, NID_commonName) == "saml2-sp-c demo SP", "CN is the demo's name");
+  expect(name_entry(subject, NID_organizationName) == "saml2-sp", "O=saml2-sp");
+  auto* names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
+  bool uri = false;
+  for (int i = 0; names && i < sk_GENERAL_NAME_num(names); i++) {
+    GENERAL_NAME* name = sk_GENERAL_NAME_value(names, i);
+    if (name->type != GEN_URI) continue;
+    const ASN1_STRING* text = name->d.uniformResourceIdentifier;
+    uri = std::string(reinterpret_cast<const char*>(ASN1_STRING_get0_data(text)), static_cast<size_t>(ASN1_STRING_length(text))) ==
+          "http://localhost:3000/saml/metadata";
+  }
+  expect(uri && names && sk_GENERAL_NAME_num(names) == 1, "one URI subjectAltName, the entityID");
+  if (names) GENERAL_NAMES_free(names);
+  X509_free(cert);
+  expect(iya::saml::service_provider_subject("saml2-sp-c demo SP") == "CN=saml2-sp-c demo SP, O=saml2-sp", "the subject as printed");
+
+  iya::saml::KeyPair fallback = iya::saml::create_service_provider_key_pair(" ", "not a uri", 1, 2048);
+  bio = BIO_new_mem_buf(fallback.certificate_pem.data(), static_cast<int>(fallback.certificate_pem.size()));
+  cert = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+  BIO_free(bio);
+  if (!cert) return;
+  expect(name_entry(X509_get_subject_name(cert), NID_commonName) == "saml2-sp service provider", "a blank name is the generic one, never a host");
+  expect(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr) == nullptr, "no subjectAltName for a non-URI");
+  X509_free(cert);
+}
+
+void test_the_c_api() {
+  iya_saml_error err{};
+  std::string plain = config_with(J::obj());
+  iya_saml_sp* sp = iya_saml_create(plain.c_str(), g_dir.c_str(), &err);
+  expect(sp != nullptr, std::string("iya_saml_create: ") + err.message);
+  if (!sp) return;
+  iya_saml_acs_result login{};
+  char* name = const_cast<char*>("alice");
+  login.name_id = name;
+  iya_saml_access access{"read", "order", "42", nullptr, nullptr, nullptr};
+  iya_saml_decision decision{};
+  expect(iya_saml_decide(sp, &login, &access, &decision, &err) == 0, "iya_saml_decide returns 0 without a pep section");
+  expect(std::string(decision.kind) == "unavailable" && decision.http_status == 403 && !decision.permit &&
+             has(decision.why, "no pep section is configured"),
+         std::string("no section is unavailable, 403: ") + decision.kind);
+  iya_saml_decision_free(&decision);
+  expect(iya_saml_decide(sp, nullptr, &access, &decision, &err) == 0 && std::string(decision.kind) == "deny", "no login is a Deny");
+  iya_saml_decision_free(&decision);
+  iya_saml_access bad{"read", "order", "42", "[1]", nullptr, nullptr};
+  expect(iya_saml_decide(sp, &login, &bad, &decision, &err) != 0 && has(err.message, "must be a JSON object"), "a resource that is not an object is refused");
+  char* status = nullptr;
+  expect(iya_saml_pep_status(sp, &status, &err) == 0 && status && std::string(status) == "{}", "no section: an empty status");
+  iya_saml_string_free(status);
+  expect(iya_saml_add_subjects(sp) == 1 && std::string(iya_saml_ssf_client_key(sp)).empty(), "the ssf defaults");
+  iya_saml_sp_free(sp);
+
+  Pdp pdp;
+  Stub server([&](const Request& request) { return pdp.serve(request); });
+  std::string pem = ec_pkcs8();
+  std::string key = write_file("c-api.pem", pem);
+  std::string central = config_with(with_pep(pep_section(key, server.url(), "central")));
+  sp = iya_saml_create(central.c_str(), g_dir.c_str(), &err);
+  expect(sp != nullptr, std::string("a central SP from C: ") + err.message);
+  if (!sp) return;
+  expect(iya_saml_decide(sp, &login, &access, &decision, &err) == 0 && decision.permit && decision.http_status == 200 &&
+             std::string(decision.kind) == "permit" && decision.obligations_json && std::string(decision.obligations_json) == "[]",
+         "a Permit from C is 200");
+  iya_saml_decision_free(&decision);
+  expect(iya_saml_pep_status(sp, &status, &err) == 0 && status && has(status, "\"mode\":\"central\"") && has(status, kSp), "the status from C");
+  iya_saml_string_free(status);
+
+  Transmitter tx;
+  Stub tx_server([&](const Request& request) { return tx.serve(request); });
+  tx.url = tx_server.url();
+  iya_saml_receiver_options options;
+  iya_saml_receiver_options_init(&options);
+  expect(options.add_subjects == 1, "add_subjects defaults to on");
+  options.transmitter = tx.url.c_str();
+  options.poll_interval_ms = 60000;
+  options.tls_key = pem.c_str();
+  options.pep_of = sp;
+  iya_saml_receiver* clash = iya_saml_receiver_create(&options, nullptr, nullptr, nullptr, nullptr, &err);
+  expect(clash == nullptr && has(err.message, "pep.assertionKey"), "the C receiver refuses the PEP's key as its TLS key");
+  options.tls_key = nullptr;
+  iya_saml_receiver* receiver = iya_saml_receiver_create(&options, nullptr, nullptr, nullptr, nullptr, &err);
+  expect(receiver != nullptr, std::string("a C receiver: ") + err.message);
+  if (receiver) {
+    expect(iya_saml_receiver_start(receiver, &err) == 0, "it starts");
+    expect(iya_saml_decide_session(sp, receiver, "L-none", &login, &access, &decision, &err) == 0 && std::string(decision.kind) == "deny" &&
+               has(decision.why, "no signed-in session"),
+           "decide_session from C: an untracked session is a Deny");
+    iya_saml_decision_free(&decision);
+    iya_saml_receiver_track(receiver, "L-c", "urn:uuid:alice", "", "IDP-1");
+    expect(iya_saml_decide_session(sp, receiver, "L-c", &login, &access, &decision, &err) == 0 && decision.permit, "a tracked one is asked");
+    iya_saml_decision_free(&decision);
+    expect(iya_saml_receiver_verify(receiver, "s", &err) == 0, "verify from C");
+    char text[256];
+    expect(iya_saml_receiver_subject_error(receiver, text, sizeof text) == 0, "no subject error");
+    iya_saml_receiver_stop(receiver);
+    iya_saml_receiver_free(receiver);
+  }
+  iya_saml_sp_free(sp);
+}
+
+// ---------------------------------------------------------------------------
 // tests/authzen/cases.json, offline.
 // ---------------------------------------------------------------------------
 
@@ -933,7 +1568,6 @@ std::vector<std::string> strings_of(const J* value) {
   return out;
 }
 
-std::string text_of(const J* value) { return value && value->type == JType::String ? value->s : ""; }
 
 iya::saml::SamlLogin case_login(const J& c) {
   std::string name = text_of(c.find("login"));
@@ -1174,6 +1808,88 @@ void test_authzen_table() {
   std::cout << "authzen table: " << run << " cases\n";
 }
 
+// The differential test: every case of one phase through a central and a
+// local ServiceProvider against a provisioned iya-sts, requiring central ==
+// local == the table's answer. It runs only when AUTHZEN_LIVE names a settings
+// file of the saml2-sp ports' shape ({"phase", "saml": <a configuration>,
+// "peps": {"central": {"name", "assertionKey"}, "local": {...}}, "out"}).
+// docker build --target test has no iya-sts, so there it reports and returns.
+void test_authzen_live() {
+  const char* path = std::getenv("AUTHZEN_LIVE");
+  if (!path || !path[0]) {
+    std::cout << "authzen live: AUTHZEN_LIVE is not set; the central == local run needs a provisioned iya-sts\n";
+    return;
+  }
+  if (g_table.type != JType::Object) g_table = iya::pep::Parse(read_file("tests/authzen/cases.json"));
+  J settings = iya::pep::Parse(read_file(path));
+  std::string phase = text_of(settings.find("phase"));
+  auto build = [&](const std::string& mode) {
+    const J* pep = settings.find("peps")->find(mode);
+    J config = *settings.find("saml");
+    J section = J::obj();
+    section.set("name", *pep->find("name"));
+    section.set("mode", J::str(mode));
+    section.set("assertionKey", *pep->find("assertionKey"));
+    section.set("pollIntervalMs", J::integer(1000));
+    section.set("heartbeatIntervalMs", J::integer(5000));
+    section.set("supportedObligations", *g_table.find("supportedObligations"));
+    config.set("pep", section);
+    return iya::saml::ServiceProvider::create(iya::pep::Stringify(config), "");
+  };
+  iya::saml::ServiceProvider central = build("central");
+  iya::saml::ServiceProvider local = build("local");
+  for (auto* sp : {&central, &local}) {
+    bool is_local = sp == &local;
+    bool ready = wait_for(
+        [&] {
+          iya::pep::Status status = sp->pep()->GetStatus();
+          return status.registered && (!is_local || status.holds_policy);
+        },
+        60);
+    expect(ready, std::string(is_local ? "local" : "central") + " PEP ready: " + sp->pep()->GetStatus().last_error);
+  }
+  J mismatches = J::arr();
+  size_t run = 0;
+  size_t equal = 0;
+  size_t expected = 0;
+  for (const J& c : g_table.find("cases")->a) {
+    std::string case_phase = text_of(c.find("phase"));
+    if ((case_phase.empty() ? "root" : case_phase) != phase) continue;
+    run++;
+    iya::pep::Decision a = case_ask(central, c);
+    iya::pep::Decision b = case_ask(local, c);
+    std::string shown_a;
+    std::string shown_b;
+    bool right = as_expected(a, *c.find("expect"), shown_a) && as_expected(b, *c.find("expect"), shown_b);
+    bool same = shown_a == shown_b;
+    equal += same ? 1 : 0;
+    expected += right ? 1 : 0;
+    std::cout << (same && right ? "ok   " : "FAIL ") << text_of(c.find("name")) << ": central " << shown_a << " local " << shown_b << "\n";
+    if (!(same && right)) {
+      J row = J::obj();
+      row.set("phase", J::str(phase));
+      row.set("case", *c.find("name"));
+      row.set("central", J::str(shown_a));
+      row.set("centralWhy", J::str(a.why));
+      row.set("local", J::str(shown_b));
+      row.set("localWhy", J::str(b.why));
+      row.set("expected", *c.find("expect"));
+      mismatches.a.push_back(row);
+    }
+  }
+  J report = J::obj();
+  report.set("phase", J::str(phase));
+  report.set("casesRun", J::integer(static_cast<int64_t>(run)));
+  report.set("centralEqualsLocal", J::integer(static_cast<int64_t>(equal)));
+  report.set("equalExpected", J::integer(static_cast<int64_t>(expected)));
+  report.set("mismatches", mismatches);
+  std::string out = text_of(settings.find("out"));
+  if (!out.empty()) std::ofstream(out) << iya::pep::Stringify(report);
+  expect(mismatches.a.empty(), std::to_string(mismatches.a.size()) + " of " + std::to_string(run) + " cases differ");
+  central.pep()->Stop();
+  local.pep()->Stop();
+}
+
 }  // namespace
 
 int main(int, char**) {
@@ -1185,6 +1901,8 @@ int main(int, char**) {
   g_dir = pattern;
   g_sp = iya::saml::create_key_pair("saml2-sp-c test SP", 30, 2048);
   g_idp = iya::saml::create_key_pair("saml2-sp-c test IdP", 30, 2048);
+  g_tx_key = load_key(g_idp.private_key_pem);
+  g_other_key = load_key(iya::saml::create_key_pair("saml2-sp-c test other", 30, 2048).private_key_pem);
   struct Case {
     const char* name;
     void (*run)();
@@ -1200,7 +1918,20 @@ int main(int, char**) {
       {"central without a cache", test_central_without_a_cache_asks_for_no_policy_events},
       {"stream patch", test_stream_patch_adds_the_policy_event_and_the_application},
       {"subject refusal", test_subject_refusal_does_not_fail_the_receiver},
+      {"from_file keeps the pep section", test_from_file_keeps_the_pep_section},
+      {"bad sections", test_bad_sections},
+      {"declared claims only", test_decide_sends_the_declared_claims_only},
+      {"policy event reaches the pep", test_the_receiver_hands_the_policy_event_to_the_pep},
+      {"stream state follows the polls", test_the_peps_stream_state_follows_the_polls},
+      {"receiver tls identity", test_the_receivers_own_tls_client_identity},
+      {"sign-in adds, last sign-out removes", test_sign_in_adds_and_the_last_sign_out_removes},
+      {"an ended session removes the subject", test_a_session_ended_by_an_event_removes_the_subject},
+      {"no subject endpoints", test_nothing_is_sent_without_the_endpoints},
+      {"verify", test_verify},
+      {"sp certificate", test_the_sp_certificate_names_the_demo_and_its_entity_id},
+      {"c api", test_the_c_api},
       {"authzen table", test_authzen_table},
+      {"authzen live central equals local", test_authzen_live},
   };
   for (const Case& c : all) {
     int before = g_failed;

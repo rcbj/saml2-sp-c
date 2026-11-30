@@ -790,6 +790,38 @@ iya::pep::Decision ServiceProvider::decide_session(const SessionIndex& sessions,
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits) { return make_key_pair(common_name, days, bits); }
 
+namespace {
+
+std::string sp_common_name(const std::string& common_name) {
+  std::string cn = trim_copy(common_name);
+  return cn.empty() ? "saml2-sp service provider" : cn;
+}
+
+// A URI the subjectAltName can carry: a scheme, no space, no comma (the
+// OpenSSL extension syntax splits on commas).
+bool san_uri_ok(const std::string& value) {
+  auto colon = value.find(':');
+  if (colon == std::string::npos || colon == 0) return false;
+  for (size_t i = 0; i < colon; ++i) {
+    char c = value[i];
+    if (!std::isalnum(static_cast<unsigned char>(c)) && c != '+' && c != '-' && c != '.') return false;
+  }
+  if (!std::isalpha(static_cast<unsigned char>(value[0])) || colon + 1 >= value.size()) return false;
+  for (char c : value) {
+    if (static_cast<unsigned char>(c) <= 0x20 || c == ',' || static_cast<unsigned char>(c) >= 0x7f) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+std::string service_provider_subject(const std::string& common_name) { return "CN=" + sp_common_name(common_name) + ", O=saml2-sp"; }
+
+KeyPair create_service_provider_key_pair(const std::string& common_name, const std::string& entity_id, int days, int bits) {
+  std::string entity = trim_copy(entity_id);
+  return make_key_pair(sp_common_name(common_name), days, bits, "saml2-sp", san_uri_ok(entity) ? entity : "");
+}
+
 KeyDestination key_destination(const std::string& config_path, const std::string& key, const std::string& cert, const std::string& common_name) {
   KeyDestination out;
   out.key_path = key;

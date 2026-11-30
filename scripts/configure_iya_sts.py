@@ -37,7 +37,7 @@ MULTIPLE_ACCOUNTS = {"key": "authn.multipleAccounts", "value": True}
 
 # The embedded PEP (--pep). PEP_KEY is relative to the configuration's directory.
 # The SP certificate subject is a name a person recognises. generate-keys adds O=saml2-sp.
-# The command does not take --entity-id on generate-keys.
+# It also adds a URI subjectAltName of the entityID, never CN=<host>.
 SP_CERT_CN = "saml2-sp-c demo SP"
 SSF_CLIENT_KEY = "generated/ssf-client.key"
 SSF_CLIENT_CERT = "generated/ssf-client.crt"

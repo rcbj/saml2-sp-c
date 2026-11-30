@@ -1084,4 +1084,25 @@ std::optional<std::string> SignalsReceiver::subject_error() const {
 
 const std::vector<std::string>& SignalsReceiver::events_requested() const { return impl->core.events_requested; }
 
+void SignalsReceiver::verify(const std::string& state) {
+  ReceiverImpl& core = impl->core;
+  std::string endpoint;
+  std::string stream_id;
+  {
+    std::lock_guard<std::mutex> lock(core.mu);
+    endpoint = core.config.str_or("verification_endpoint");
+    stream_id = core.stream.str_or("stream_id");
+  }
+  if (endpoint.empty()) throw Failure("ssf", "the transmitter publishes no verification_endpoint");
+  if (stream_id.empty()) throw Failure("ssf", "the receiver has no stream yet; start() it first");
+  std::vector<std::pair<std::string, Json>> fields;
+  fields.emplace_back("stream_id", jstr(stream_id));
+  if (!state.empty()) fields.emplace_back("state", jstr(state));
+  Json body = jobj(std::move(fields));
+  CallAnswer answer = call_transmitter(core, "POST", endpoint, &body);
+  if (answer.status != 200 && answer.status != 204) {
+    throw Failure("ssf", "verification at " + endpoint + " answered " + std::to_string(answer.status));
+  }
+}
+
 }  // namespace iya::saml

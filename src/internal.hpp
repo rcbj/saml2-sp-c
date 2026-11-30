@@ -120,7 +120,9 @@ std::string rsa_kind(EVP_PKEY* key);
 bool same_rsa_public(EVP_PKEY* key, X509* cert);
 std::string fingerprint_sha256(X509* cert);
 std::string valid_to_text(X509* cert);
-KeyPair make_key_pair(const std::string& common_name, int days, int bits);
+// organization and san_uri are left out when empty.
+KeyPair make_key_pair(const std::string& common_name, int days, int bits, const std::string& organization = "",
+                      const std::string& san_uri = "");
 
 std::string b64_encode(const unsigned char* data, size_t len);
 std::string b64_encode(const std::string& data);

@@ -179,6 +179,12 @@ class ServiceProvider {
 };
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits);
+// The SP's own key pair: CN=common_name (blank is "saml2-sp service provider"),
+// O=saml2-sp, and a URI subjectAltName of the entityID when it is a URI. Never
+// a bare host name, so a certificate never reads CN=localhost.
+KeyPair create_service_provider_key_pair(const std::string& common_name, const std::string& entity_id, int days, int bits);
+// The subject create_service_provider_key_pair writes, as "CN=..., O=saml2-sp".
+std::string service_provider_subject(const std::string& common_name);
 KeyDestination key_destination(const std::string& config_path, const std::string& key, const std::string& cert,
                                const std::string& common_name);
 std::string metadata_for_config(const std::string& path, const std::string& entity_id, const std::string& acs_url);
@@ -236,6 +242,11 @@ class SignalsReceiver {
   // The last Add/Remove Subject refusal or failure. Never fatal, never retried.
   std::optional<std::string> subject_error() const;
   const std::vector<std::string>& events_requested() const;
+  // Asks the transmitter for a verification event on this stream (SSF 1.0
+  // section 8.1.4). state, when not empty, is echoed in the event. Throws
+  // when the transmitter publishes no verification_endpoint, when there is no
+  // stream yet (call start() first), or when it answers other than 200 or 204.
+  void verify(const std::string& state = "");
 
  private:
   struct Impl;
