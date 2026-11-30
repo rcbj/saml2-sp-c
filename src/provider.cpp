@@ -766,11 +766,15 @@ int ServiceProvider::idp_certificate_count() const { return static_cast<int>(imp
 const std::string& ServiceProvider::certificate_pem() const { return impl->core.config.certificate_pem; }
 const std::string& ServiceProvider::private_key_pem() const { return impl->core.config.private_key_pem; }
 const std::string& ServiceProvider::idp_ca() const { return impl->core.config.idp_ca; }
+bool ServiceProvider::has_pep() const { return impl->core.config.has_pep; }
+#if IYA_SAML_PEP
 std::shared_ptr<iya::pep::Pep> ServiceProvider::pep() const { return impl->core.config.pep; }
+#endif
 bool ServiceProvider::add_subjects() const { return impl->core.config.add_subjects; }
 const std::string& ServiceProvider::ssf_client_certificate() const { return impl->core.config.ssf_client_certificate; }
 const std::string& ServiceProvider::ssf_client_key() const { return impl->core.config.ssf_client_key; }
 
+#if IYA_SAML_PEP
 iya::pep::Decision ServiceProvider::decide(const SamlLogin& login, const iya::pep::Access& access) const {
   if (!impl->core.config.pep) return iya::pep::Decision::Unavailable("no pep section is configured");
   try {
@@ -787,6 +791,7 @@ iya::pep::Decision ServiceProvider::decide_session(const SessionIndex& sessions,
   if (!sessions.contains(local_id)) return iya::pep::Decision::Deny("no signed-in session");
   return decide(login, access);
 }
+#endif
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits) { return make_key_pair(common_name, days, bits); }
 

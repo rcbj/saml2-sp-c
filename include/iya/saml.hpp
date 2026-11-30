@@ -3,7 +3,13 @@
 
 #pragma once
 
+#include "iya/saml_build.h"
+
+// Without the embedded PEP (-DIYA_SAML_PEP=OFF) the PEP members below are left
+// out, and a configuration with a pep section is refused at load.
+#if IYA_SAML_PEP
 #include "iya/pep.hpp"
+#endif
 
 #include <chrono>
 #include <cstdint>
@@ -105,8 +111,10 @@ class SessionIndex {
   int max_;
 };
 
+#if IYA_SAML_PEP
 // The AuthZEN subject a sign-in is. The id is username() or the NameID.
 iya::pep::Subject subject_of(const SamlLogin& login);
+#endif
 
 struct KeyPair {
   std::string private_key_pem;
@@ -160,6 +168,9 @@ class ServiceProvider {
   const std::string& certificate_pem() const;
   const std::string& private_key_pem() const;
   const std::string& idp_ca() const;
+  // True when the configuration carries a pep section (its PEP then runs).
+  bool has_pep() const;
+#if IYA_SAML_PEP
   // Empty when the configuration has no pep section, or the PEP did not start.
   std::shared_ptr<iya::pep::Pep> pep() const;
   // A Permit is the only decision whose HTTP status is 200. This does not throw:
@@ -168,6 +179,7 @@ class ServiceProvider {
   // Deny "no signed-in session" when the index does not hold local_id, without asking the PEP.
   iya::pep::Decision decide_session(const SessionIndex& sessions, const std::string& local_id, const SamlLogin& login,
                                     const iya::pep::Access& access) const;
+#endif
   bool add_subjects() const;
   const std::string& ssf_client_certificate() const;
   const std::string& ssf_client_key() const;
@@ -216,8 +228,10 @@ struct ReceiverOptions {
   std::function<void(const std::string& level, const std::string& message)> log;
   // Add Subject at sign-in and Remove Subject when the last one ends. Default on.
   bool add_subjects = true;
+#if IYA_SAML_PEP
   // When set, and the PEP wants policy events, they ride this receiver's stream.
   std::shared_ptr<iya::pep::Pep> pep;
+#endif
 };
 
 class SignalsReceiver {

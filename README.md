@@ -8,14 +8,16 @@ Version 0.2.0. License: MIT. `develop` and `main` are one commit when this tree 
 
 The build installs the library, its public headers and a CMake package. It builds static by
 default and shared with `-DBUILD_SHARED_LIBS=ON`; `-DIYA_SAML_BUILD_TESTS=OFF -DIYA_SAML_BUILD_PROGRAMS=OFF`
-builds the library alone (both are on only when this is the top-level project). Then:
+builds the library alone (both are on only when this is the top-level project). The embedded iya-sts PEP is
+optional: `-DIYA_SAML_PEP=OFF` builds without it, and a configuration with a `pep` section is then refused at
+load (see [docs/remote-pep.md](docs/remote-pep.md#build)); it is on by default. Then:
 
 ```cmake
 find_package(iya_saml REQUIRED)
 target_link_libraries(app PRIVATE iya::saml)
 ```
 
-The package finds the library's own dependencies, `iya_pep` among them, and the target carries the include
+The package finds the library's own dependencies, `iya_pep` among them when the PEP is built in, and the target carries the include
 directory and C++17. `libiya_pep` is installed beside `libiya_saml`; the shared library's `INSTALL_RPATH`
 is `$ORIGIN` and the package adds that directory to a consumer's link line, so a shared consumer loads both. The Docker test stage checks this: it installs the static and the shared
 library and builds the C++ smoke test against each through `find_package` (`tests/package/`).
@@ -34,7 +36,8 @@ conan create saml2-sp-c --version=0.1.2 --build=missing
 ```
 
 `--version` may be left out, since the recipe reads `VERSION`; given, it must match.
-`-o "iya-saml2-sp/*:shared=True"` builds the shared library; the recipe refuses Windows, which
+`-o "iya-saml2-sp/*:shared=True"` builds the shared library, and `-o "iya-saml2-sp/*:pep=False"` builds it
+without the embedded PEP (with it, the default, the package lists `iya_pep` as well as `iya_saml`); the recipe refuses Windows, which
 the library does not support yet. A project then requires it like any other package:
 
 ```
@@ -60,9 +63,9 @@ C includes `iya_saml.h`. `iya_saml_create`, `iya_saml_login`, and `iya_saml_acs`
 
 `saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, `ssf`, and `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
 
-A `pep` object turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)): the library registers it, sends heartbeats, pulls the policy and the catalogue, answers the PIP, decides locally (the default) or asks iya-sts centrally, and sends decision records. It does not reverse-proxy. The PEP is keyed on the SP's `entityId`, and `pdpUrl` defaults to the identity provider's `entityID`. `ServiceProvider::decide` and `decide_session` return a `Decision` whose `HttpStatus()` is 200 for a Permit and 403 for anything else; no policy, an unreachable PDP, a bad answer and an engine fault are `Unavailable`, never a Permit, and a Permit with an obligation the host did not list in `supportedObligations` is a Deny. Without a `pep` section every decision is `Unavailable`. The library always links [iya-pep-c](https://github.com/rcbj/iya-pep-c) at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`. It refuses a `pep.assertionKey` whose JWK thumbprint (`iya::pep::PemThumbprint`) is that of `privateKey` or `ssf.clientKey`.
+A `pep` object turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)): the library registers it, sends heartbeats, pulls the policy and the catalogue, answers the PIP, decides locally (the default) or asks iya-sts centrally, and sends decision records. It does not reverse-proxy. The PEP is keyed on the SP's `entityId`, and `pdpUrl` defaults to the identity provider's `entityID`. `ServiceProvider::decide` and `decide_session` return a `Decision` whose `HttpStatus()` is 200 for a Permit and 403 for anything else; no policy, an unreachable PDP, a bad answer and an engine fault are `Unavailable`, never a Permit, and a Permit with an obligation the host did not list in `supportedObligations` is a Deny. Without a `pep` section every decision is `Unavailable`. With `IYA_SAML_PEP` on (the default) the library links [iya-pep-c](https://github.com/rcbj/iya-pep-c), pinned at `c4f2c3adbd704d3c5d567cecc4e304d3b09dc622`; with it off, a `pep` section is refused at load (`pep is configured, and this build has no embedded PEP (build with -DIYA_SAML_PEP=ON)`). It refuses a `pep.assertionKey` whose JWK thumbprint (`iya::pep::PemThumbprint`) is that of `privateKey` or `ssf.clientKey`.
 
-From C, `iya_saml_decide`, `iya_saml_decide_session` and `iya_saml_pep_status` are the same operations, and `iya_saml_receiver_create` takes the receiver's TLS identity, `add_subjects` and the SP whose PEP it serves.
+From C, `iya_saml_decide` (with the action's and the resource's properties and the context as JSON objects), `iya_saml_decide_session` and `iya_saml_pep_status` are the same operations, `iya_saml_decision` carries the Permit's `obligations_json` and `advice_json`, `iya_saml_has_pep()` says whether the PEP is built in, and `iya_saml_receiver_create` takes the receiver's TLS identity, `add_subjects` and the SP whose PEP it serves.
 
 `ssf.clientCertificate` and `ssf.clientKey` (both or neither) are the Shared Signals receiver's own TLS client identity; without them it uses the SP key pair. `ssf.addSubjects` (default `true`) makes the receiver call Add Subject at sign-in and Remove Subject when a person's last session ends.
 
@@ -96,7 +99,7 @@ docker build --target test .
 
 The suite runs in a container. The `test` stage is not the default image. The last stage is the demo and does not run the suite.
 
-Signatures and decryption use OpenSSL. Exclusive canonicalization uses libxml2. The JSON parser and the HTTP client are in this repository. The stub identity provider is in the test files. Keys are generated in the test. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `idpCa` chain file is the trust store (the leaf alone is refused, and so is a forged leaf followed by the real CA certificates), that the host name is verified, and that `scripts/trust_chain.py` writes the whole chain. `TestEmbeddedPep` (`tests/pep_tests.cpp`) covers the embedded PEP against stub PDPs and transmitters, including every case of `tests/authzen/cases.json` through a local ServiceProvider, and `TestProtectedPagesAskThePep` the demo's protected pages; neither skips.
+Signatures and decryption use OpenSSL. Exclusive canonicalization uses libxml2. The JSON parser and the HTTP client are in this repository. The stub identity provider is in the test files. Keys are generated in the test. `tests/trust.c` serves HTTPS from a four-certificate chain shaped like iya-sts's and checks that the whole `idpCa` chain file is the trust store (the leaf alone is refused, and so is a forged leaf followed by the real CA certificates), that the host name is verified, and that `scripts/trust_chain.py` writes the whole chain. `TestEmbeddedPep` (`tests/pep_tests.cpp`) covers the embedded PEP against stub PDPs and transmitters, including every case of `tests/authzen/cases.json` through a local ServiceProvider, and `TestProtectedPagesAskThePep` the demo's protected pages; neither skips. `TestThePepBuildOption` (`tests/pep_build_test.c`) runs in both builds the test image makes, with `IYA_SAML_PEP` on and off, and checks that without the PEP a `pep` section is refused at load and every decision is Unavailable.
 
 ## Live iya-sts test and the nightly suite
 

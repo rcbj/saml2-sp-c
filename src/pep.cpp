@@ -45,7 +45,7 @@ Json json_string(const std::string& value) {
   return out;
 }
 
-Json json_number(std::int64_t value) {
+[[maybe_unused]] Json json_number(std::int64_t value) {
   Json out;
   out.type = Json::Type::Number;
   out.num = static_cast<double>(value);
@@ -53,7 +53,7 @@ Json json_number(std::int64_t value) {
   return out;
 }
 
-bool text_is_integer(const std::string& text, std::int64_t& out) {
+[[maybe_unused]] bool text_is_integer(const std::string& text, std::int64_t& out) {
   if (text.empty()) return false;
   for (char c : text) {
     if (c == '.' || c == 'e' || c == 'E') return false;
@@ -116,6 +116,7 @@ std::string first_mail(const SamlLogin& login) {
   return "";
 }
 
+#if IYA_SAML_PEP
 iya::pep::J values_as_j(const std::vector<std::string>& values) {
   if (values.empty()) return iya::pep::J::arr();
   if (values.size() == 1) return iya::pep::J::str(values.front());
@@ -123,23 +124,27 @@ iya::pep::J values_as_j(const std::vector<std::string>& values) {
   for (const std::string& value : values) list.a.push_back(iya::pep::J::str(value));
   return list;
 }
+#endif
 
 void put_bool(Json& object, const char* key, bool value) { object.fields.emplace_back(key, json_bool(value)); }
 
 void put_string(Json& object, const char* key, const std::string& value) { object.fields.emplace_back(key, json_string(value)); }
 
-void put_u64(Json& object, const char* key, std::uint64_t value) {
+[[maybe_unused]] void put_u64(Json& object, const char* key, std::uint64_t value) {
   if (value > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) value = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
   object.fields.emplace_back(key, json_number(static_cast<std::int64_t>(value)));
 }
 
-void put_ms(Json& object, const char* key, const std::optional<std::chrono::milliseconds>& value) {
+[[maybe_unused]] void put_ms(Json& object, const char* key, const std::optional<std::chrono::milliseconds>& value) {
   if (!value) return;
   put_u64(object, key, static_cast<std::uint64_t>(value->count() < 0 ? 0 : value->count()));
 }
 
 }  // namespace
 
+const char* const kNoPepBuild = "pep is configured, and this build has no embedded PEP (build with -DIYA_SAML_PEP=ON)";
+
+#if IYA_SAML_PEP
 iya::pep::J to_pep_j(const Json& value) {
   switch (value.type) {
     case Json::Type::Null:
@@ -171,6 +176,7 @@ iya::pep::J to_pep_j(const Json& value) {
   }
   return iya::pep::J::nul();
 }
+#endif
 
 void fill_pep_and_ssf(ResolvedConfig& out, const Json& config, const std::string& base) {
   const Json* ssf = config.find("ssf");
@@ -211,6 +217,11 @@ void fill_pep_and_ssf(ResolvedConfig& out, const Json& config, const std::string
   }
   const Json* pep = config.find("pep");
   if (!pep || pep->type == Json::Type::Null) return;
+#if !IYA_SAML_PEP
+  // As Rust's library without its `pep` feature: a section this build cannot
+  // enforce is refused, never ignored, so nothing is left unprotected unseen.
+  throw Failure("config", kNoPepBuild);
+#endif
   if (pep->type != Json::Type::Object) throw Failure("config", "pep must be an object");
   out.has_pep = true;
   out.pep_section = *pep;
@@ -225,6 +236,9 @@ void fill_pep_and_ssf(ResolvedConfig& out, const Json& config, const std::string
 
 void attach_pep(SpImpl& sp) {
   if (!sp.config.has_pep) return;
+#if !IYA_SAML_PEP
+  throw Failure("config", kNoPepBuild);
+#else
   try {
     iya::pep::PepConfig parsed = iya::pep::PepConfig::FromJson(to_pep_j(sp.config.pep_section), sp.idp.entity_id, sp.config.entity_id);
     auto pep = std::make_shared<iya::pep::Pep>(iya::pep::Pep::Create(std::move(parsed)));
@@ -249,6 +263,7 @@ void attach_pep(SpImpl& sp) {
     }
     throw Failure("config", message);
   }
+#endif
 }
 
 std::string SamlLogin::username() const {
@@ -272,6 +287,7 @@ std::string display_name(const SamlLogin& login) {
   return login.name_id;
 }
 
+#if IYA_SAML_PEP
 iya::pep::Subject subject_of(const SamlLogin& login) {
   iya::pep::J properties = iya::pep::J::obj();
   for (const auto& item : login.attributes) properties.set(item.first, values_as_j(item.second));
@@ -296,6 +312,32 @@ iya::pep::Subject subject_of(const SamlLogin& login) {
   std::string id = login.username();
   if (id.empty()) id = login.name_id;
   return iya::pep::Subject::User(id, std::move(properties));
+}
+
+#endif
+
+#if !IYA_SAML_PEP
+namespace {
+
+Json load_failure(bool configured, const std::string& load_error, const std::string& missing) {
+  Json out;
+  out.type = Json::Type::Object;
+  if (!configured) return out;
+  put_bool(out, "running", false);
+  put_string(out, "lastError", load_error.empty() ? missing : load_error);
+  return out;
+}
+
+}  // namespace
+
+Json pep_status_of(const ServiceProvider*, bool configured, const std::string& load_error) {
+  // A section is refused at load in this build, so only a load failure can be shown.
+  return load_failure(configured, load_error, kNoPepBuild);
+}
+#else
+Json pep_status_of(const ServiceProvider* sp, bool configured, const std::string& load_error) {
+  std::shared_ptr<iya::pep::Pep> pep = sp ? sp->pep() : nullptr;
+  return pep_status_json(pep.get(), configured, load_error);
 }
 
 Json pep_status_json(const iya::pep::Pep* pep, bool configured, const std::string& load_error) {
@@ -353,5 +395,7 @@ Json pep_status_json(const iya::pep::Pep* pep, bool configured, const std::strin
   put_ms(out, "uptime", status.uptime);
   return out;
 }
+
+#endif
 
 }  // namespace iya::saml

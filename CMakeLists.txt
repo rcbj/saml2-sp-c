@@ -20,6 +20,10 @@ else()
 endif()
 option(IYA_SAML_BUILD_TESTS "Build the tests" ${IYA_SAML_TOP_LEVEL})
 option(IYA_SAML_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_SAML_TOP_LEVEL})
+# The embedded iya-sts PEP (iya-pep-c, pinned below), as Rust's optional `pep`
+# feature. OFF builds the library without it, and a configuration that carries
+# a pep section is then refused at load.
+option(IYA_SAML_PEP "Build the embedded iya-sts PEP (iya-pep-c)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -29,14 +33,21 @@ find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(ZLIB REQUIRED)
 
-# The embedded PEP is iya-pep, fetched at this commit. Its own suite stays off;
-# this tree's pep tests always run.
-include(FetchContent)
-FetchContent_Declare(iya_pep
-  GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-  GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
-set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-FetchContent_MakeAvailable(iya_pep)
+# The embedded PEP is iya-pep, fetched at this commit, never a branch. Its own
+# suite stays off; this tree's pep tests run whenever IYA_SAML_PEP is on.
+if(IYA_SAML_PEP)
+  include(FetchContent)
+  FetchContent_Declare(iya_pep
+    GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+    GIT_TAG c4f2c3adbd704d3c5d567cecc4e304d3b09dc622)
+  set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(iya_pep)
+  set(IYA_SAML_PEP_TARGET iya::pep)
+else()
+  set(IYA_SAML_PEP_TARGET)
+endif()
+# iya/saml_build.h tells a consumer (and the sources) whether the PEP is built in.
+configure_file(cmake/saml_build.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/iya/saml_build.h @ONLY)
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_saml
@@ -53,9 +64,10 @@ add_library(iya_saml
 add_library(iya::saml ALIAS iya_saml)
 target_include_directories(iya_saml
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB iya::pep)
+target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB ${IYA_SAML_PEP_TARGET})
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_saml PUBLIC cxx_std_17)
 set_target_properties(iya_saml PROPERTIES
@@ -79,6 +91,7 @@ install(TARGETS iya_saml EXPORT iya_samlTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/iya/saml_build.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iya)
 install(EXPORT iya_samlTargets NAMESPACE iya:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_saml)
 configure_package_config_file(cmake/iya_samlConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/iya_samlConfig.cmake
@@ -165,9 +178,17 @@ foreach(name ${TRUST_CASES})
 endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)
 set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
+# The C API's PEP calls in either build: with the PEP, without a section; without
+# it, a pep section refused at load and every decision Unavailable.
+add_executable(pep_build_test tests/pep_build_test.c)
+target_link_libraries(pep_build_test PRIVATE iya_saml)
+add_test(NAME TestThePepBuildOption COMMAND pep_build_test)
+set_tests_properties(TestThePepBuildOption PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 60)
+if(IYA_SAML_PEP)
 add_executable(pep_tests tests/pep_tests.cpp)
 target_include_directories(pep_tests PRIVATE src)
 target_link_libraries(pep_tests PRIVATE iya_saml OpenSSL::Crypto)
 add_test(NAME TestEmbeddedPep COMMAND pep_tests)
 set_tests_properties(TestEmbeddedPep PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 300)
+endif()
 endif()
