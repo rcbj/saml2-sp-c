@@ -274,12 +274,14 @@ The Shared Signals receiver has a TLS client identity of its own: `ssf.clientCer
 
 ## The demo
 
+The signed-in home page has three tabs: **Identity**, **CAEP & RISC events**, and **Policy enforcement**. On the events tab the button is **Request verification event**. The policy tab is four collapsible panes: Decisions (how many, allowed, denied, unavailable, stopped by an obligation, and the mean and slowest time), Cached policy, The PEP, and Control plane. Denied counts refusals. With no PEP configured the tab says there is no policy enforcement point.
+
 The demo protects two pages. Both are 401 signed out. Signed in, they answer `HttpStatus()`: 200 on a Permit, and 403 on a Deny and on `Unavailable` (which is every request when `demo/saml.json` has no `pep` section).
 
 - `GET /orders/<id>` is `read` on resource type `order` and that id; any other method is `write`. The demo policy permits `read` when the sign-in carried an AuthnContextClassRef.
 - `GET /attribute-protected` is `read` on resource type `attribute-protected` and id `attr1`. The policy permits it when the person's directory attribute `attr1` is `abc123`, which the PEP asks iya-sts's PIP for: it is not in the assertion.
 
-Every page links the demo home, Attribute-protected and Order 42, and shows the username, not the NameID. With a `pep` section the signed-in home page has a *Policy enforcement* pane that `demo/public/pep.js` redraws from `GET /pep-status.html` every two seconds. `GET /pep-status` is the status JSON (401 signed out), and `GET /live-status` carries it under `pep`.
+Every page links the demo home, Attribute-protected and Order 42, and shows the username, not the NameID. `demo/public/pep.js` redraws the Policy enforcement tab from `GET /pep-status.html` every two seconds. `GET /pep-status` is the status JSON (401 signed out), and `GET /live-status` carries it under `pep`.
 
 ```bash
 ADMIN_API_CLIENT_SECRET=... python3 scripts/configure_iya_sts.py --pep central
