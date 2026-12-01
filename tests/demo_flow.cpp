@@ -122,29 +122,32 @@ class Server {
 
   void Start(std::function<HttpResp(const HttpReq &)> handler) {
     handler_ = std::move(handler);
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listen_fd_ < 0) Fail("socket");
+    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) Fail("socket");
     int one = 1;
-    setsockopt(listen_fd_, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     addr.sin_port = 0;
-    if (bind(listen_fd_, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) Fail("bind");
+    if (bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof addr) != 0) Fail("bind");
     socklen_t len = sizeof addr;
-    if (getsockname(listen_fd_, reinterpret_cast<sockaddr *>(&addr), &len) != 0) Fail("getsockname");
+    if (getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len) != 0) Fail("getsockname");
     port_ = ntohs(addr.sin_port);
-    if (listen(listen_fd_, 64) != 0) Fail("listen");
-    stop_ = false;
+    if (listen(fd, 64) != 0) Fail("listen");
+    // Publish the socket before the thread starts. Accept keeps this value;
+    // Stop only exchanges it, so the two threads do not race on the member.
+    listen_fd_.store(fd);
+    stop_.store(false);
     accept_ = std::thread([this] { Accept(); });
   }
 
   void Stop() {
-    stop_ = true;
-    if (listen_fd_ >= 0) {
-      ::shutdown(listen_fd_, SHUT_RDWR);
-      ::close(listen_fd_);
-      listen_fd_ = -1;
+    stop_.store(true);
+    int fd = listen_fd_.exchange(-1);
+    if (fd >= 0) {
+      ::shutdown(fd, SHUT_RDWR);
+      ::close(fd);
     }
     if (accept_.joinable()) accept_.join();
     std::vector<std::thread> clients;
@@ -159,10 +162,11 @@ class Server {
 
  private:
   void Accept() {
-    while (!stop_) {
-      int client = ::accept(listen_fd_, nullptr, nullptr);
+    int fd = listen_fd_.load();
+    while (!stop_.load()) {
+      int client = ::accept(fd, nullptr, nullptr);
       if (client < 0) {
-        if (stop_) return;
+        if (stop_.load()) return;
         continue;
       }
       std::lock_guard<std::mutex> lock(mu_);
@@ -245,7 +249,7 @@ class Server {
   }
 
   std::function<HttpResp(const HttpReq &)> handler_;
-  int listen_fd_ = -1;
+  std::atomic<int> listen_fd_{-1};
   int port_ = 0;
   std::atomic<bool> stop_{false};
   std::thread accept_;
