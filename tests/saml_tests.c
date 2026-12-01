@@ -3084,6 +3084,9 @@ static int test_protected_pages(void) {
     }
     char* home = rc ? NULL : demo_request(port, "GET", "/", cookie, "");
     if (!rc && (!home || !contains(home, "href=\"/attribute-protected\"") || !contains(home, "href=\"/orders/42\""))) rc = fail(home ? home : "/");
+    if (!rc && (!home || !contains(home, "role=\"tablist\"") || !contains(home, ">Identity<") ||
+                !contains(home, "CAEP &amp; RISC events") || !contains(home, ">Policy enforcement<")))
+      rc = fail(home ? home : "/");
     free(home);
   }
   free(reply);

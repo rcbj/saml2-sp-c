@@ -31,7 +31,24 @@
 #include <thread>
 #include <vector>
 
+#include <cstdlib>
+#include <exception>
+
 namespace fs = std::filesystem;
+
+#ifdef IYA_SAML_DEMO_FLOW
+namespace iya_demo_flow {
+struct Answer {
+  int status = 0;
+  std::string location;
+  std::string body;
+};
+void Prepare(const std::string& config_path);
+std::string Seed(const std::string& username);
+Answer Call(const std::string& method, const std::string& target, const std::string& cookie);
+void Shutdown();
+}  // namespace iya_demo_flow
+#endif
 
 namespace {
 
@@ -415,6 +432,12 @@ std::string query_get(const std::string& query, const std::string& key) {
   return found == values.end() ? "" : found->second;
 }
 
+std::string page_tab(const std::string& query) {
+  std::string tab = query_get(query, "tab");
+  if (tab == "events" || tab == "pep") return tab;
+  return "identity";
+}
+
 std::string cookie_header(const std::string& name, const std::string& value, const std::string& path, int max_age, const std::string& same_site) {
   std::ostringstream out;
   out << name << "=" << value << "; Path=" << path << "; Max-Age=" << max_age << "; HttpOnly";
@@ -460,6 +483,17 @@ std::string site_nav() {
          "<a href=\"/attribute-protected\">Attribute-protected</a><a href=\"/orders/42\">Order 42</a></nav>";
 }
 
+std::string section_tabs(const std::string& active, size_t count) {
+  auto link = [&](const std::string& id, const std::string& label) {
+    std::string selected = id == active ? "true" : "false";
+    return "<a class=\"page-tab\" role=\"tab\" href=\"/?tab=" + id + "\" aria-selected=\"" + selected + "\">" + label + "</a>";
+  };
+  std::string shown = count == 0 ? std::string() : std::to_string(count);
+  std::string events = "CAEP &amp; RISC events <span class=\"count\" id=\"signal-count\">" + shown + "</span>";
+  return "<nav class=\"page-tabs\" role=\"tablist\" aria-label=\"Sections\">" + link("identity", "Identity") +
+         link("events", events) + link("pep", "Policy enforcement") + "</nav>";
+}
+
 std::string json_shown(const iya::saml::Json* value) {
   if (!value) return "";
   if (value->type == iya::saml::Json::Type::String) return value->text;
@@ -477,8 +511,38 @@ std::string pep_fragment() {
   for (const char* key : keys) {
     rows += "<tr><th>" + html_escape(key) + "</th><td>" + html_escape(json_shown(state.find(key))) + "</td></tr>";
   }
+  for (const char* extra : {"allowed", "refused", "denied"}) {
+    if (!state.find(extra)) continue;
+    rows += "<tr><th>" + html_escape(extra) + "</th><td>" + html_escape(json_shown(state.find(extra))) + "</td></tr>";
+  }
   return "<details class=\"pane card\" id=\"pep-state\" open><summary><h2>Policy enforcement</h2></summary><table class=\"facts\">" + rows +
          "</table></details>";
+}
+
+std::string events_panel(const std::string& verify) {
+  std::vector<std::pair<std::string, std::string>> copy;
+  std::string state;
+  {
+    std::lock_guard<std::mutex> lock(g_live_mu);
+    copy = g_events;
+    state = g_receiver_state;
+  }
+  std::string notice;
+  if (verify == "sent") {
+    notice = "<p class=\"notice\">A verification event was requested; it appears below when the transmitter sends it.</p>";
+  } else if (verify == "refused") {
+    notice = "<p class=\"problem\">The transmitter refused the verification request.</p>";
+  }
+  std::string items;
+  for (auto it = copy.rbegin(); it != copy.rend(); ++it) {
+    items += "<li class=\"log-item\"><p>" + html_escape(it->first) + "</p>";
+    if (!it->second.empty()) items += "<p><small>jti " + html_escape(it->second) + "</small></p>";
+    items += "</li>";
+  }
+  if (items.empty()) items = "<li class=\"empty\">No CAEP or RISC event yet.</li>";
+  return notice + "<p><small>Shared Signals: " + html_escape(state) + "</small></p>" +
+         "<form method=\"post\" action=\"/signals/verify\"><button type=\"submit\">Request verification event</button></form>" +
+         "<ul class=\"log\" id=\"log\">" + items + "</ul>";
 }
 
 std::string acs_path(iya::saml::ServiceProvider& sp) {
@@ -578,18 +642,30 @@ void handle(int fd, const Request& request) {
     bool signed_in = current_session(cookies["sid"], &current);
     std::string body = site_nav() + "<h1>SAML service provider</h1>";
     if (!problem.empty() && !signed_in) body += "<p class=\"problem\">" + html_escape(problem) + "</p>";
-    body += "<p>Shared Signals: " + html_escape(receiver_state()) + "</p>";
     std::string scripts;
     if (signed_in) {
-      body += "<p>Signed in as <strong>" + html_escape(iya::saml::display_name(current.login)) + "</strong> (" + html_escape(current.login.binding) +
-              ").</p>";
-      body += "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>";
-      if (g_file_has_pep) {
-        body += "<div id=\"pep-panel\">" + pep_fragment() + "</div>";
-        scripts = "<script src=\"/pep.js\"></script>";
+      std::string tab = page_tab(request.query);
+      size_t count = 0;
+      {
+        std::lock_guard<std::mutex> lock(g_live_mu);
+        count = g_events.size();
       }
-    } else if (problem.empty()) {
-      body += "<p><a href=\"/login\">Sign in</a></p>";
+      std::string panel = "<p>Signed in as <strong>" + html_escape(iya::saml::display_name(current.login)) + "</strong> (" +
+                          html_escape(current.login.binding) + ").</p>";
+      if (tab == "events") panel = events_panel(query_get(request.query, "verify"));
+      else if (tab == "pep") {
+        if (g_file_has_pep) {
+          panel = "<div id=\"pep-panel\">" + pep_fragment() + "</div>";
+          scripts = "<script src=\"/pep.js\"></script>";
+        } else {
+          panel = "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>";
+        }
+      }
+      body += section_tabs(tab, count) + "<div role=\"tabpanel\" id=\"panel\" data-tab=\"" + tab + "\">" + panel + "</div>";
+      body += "<form method=\"post\" action=\"/logout\"><button type=\"submit\">Log out</button></form>";
+    } else {
+      body += "<p>Shared Signals: " + html_escape(receiver_state()) + "</p>";
+      if (problem.empty()) body += "<p><a href=\"/login\">Sign in</a></p>";
     }
     write_page(fd, "saml2-sp", body, 200, signed_in, scripts);
     return;
@@ -677,6 +753,30 @@ void handle(int fd, const Request& request) {
               "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign-in failed</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><h1>Sign-in failed</h1><p class=\"problem\">" +
                   html_escape(ex.what()) + "</p><p><a href=\"/\">Start again</a></p></body></html>");
     }
+    return;
+  }
+  if (request.path == "/signals/verify" && request.method == "POST") {
+    auto cookies = cookies_of(request);
+    Held current;
+    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+      respond(fd, 303, "See Other", {{"location", "/"}, {"cache-control", "no-store"}}, "");
+      return;
+    }
+    std::string outcome = "refused";
+    if (iya::saml::SignalsReceiver* signals = receiver()) {
+      try {
+        signals->verify(b64url(random_bytes(8)));
+        try {
+          signals->poll_once();
+        } catch (const std::exception&) {
+        }
+        outcome = "sent";
+      } catch (const std::exception& ex) {
+        std::printf("ssf: verification request refused: %s\n", ex.what());
+        std::fflush(stdout);
+      }
+    }
+    respond(fd, 303, "See Other", {{"location", "/?tab=events&verify=" + outcome}, {"cache-control", "no-store"}}, "");
     return;
   }
   if (request.path == "/logout" && request.method == "POST") {
@@ -860,8 +960,129 @@ void serve(int fd) {
   handle(fd, request);
 }
 
+#ifdef IYA_SAML_DEMO_FLOW
+void FlowPrepare(const std::string& config_path) {
+  ::setenv("SAML_CONFIG", config_path.c_str(), 1);
+  ::unsetenv("PUBLIC_URL");
+  ::unsetenv("PORT");
+  configure(0, nullptr);
+  if (provider() == nullptr) throw std::runtime_error(g_sp_error.empty() ? "the service provider did not start" : g_sp_error);
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  std::string state;
+  while (std::chrono::steady_clock::now() < deadline) {
+    {
+      std::lock_guard<std::mutex> lock(g_live_mu);
+      state = g_receiver_state;
+    }
+    if (state.find("polling stream") != std::string::npos) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      return;
+    }
+    if (state.find("not running") != std::string::npos) throw std::runtime_error(state);
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
+  throw std::runtime_error("the receiver did not poll: " + state);
+}
+
+std::string FlowSeed(const std::string& username) {
+  if (g_receiver == nullptr) throw std::runtime_error("the receiver is not running");
+  iya::saml::SamlLogin login;
+  login.name_id = username;
+  login.binding = "post";
+  login.issuer = "https://idp.saml-sp.test";
+  login.authn_context_class_ref = "urn:oasis:names:tc:SAML:2.0:ac:classes:PasswordProtectedTransport";
+  login.attributes["username"] = {username};
+  login.authn_instant = std::chrono::system_clock::now();
+  std::string sid = b64url(random_bytes(18));
+  auto until = std::chrono::system_clock::now() + std::chrono::hours(1);
+  {
+    std::lock_guard<std::mutex> lock(g_sessions_mu);
+    g_sessions[sid] = Held{login, until};
+  }
+  g_receiver->track(sid, login, until);
+  return "sid=" + sid;
+}
+
+iya_demo_flow::Answer FlowCall(const std::string& method, const std::string& target, const std::string& cookie) {
+  int sv[2] = {-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) throw std::runtime_error("socketpair");
+  std::string raw;
+  std::thread reader([&] {
+    char buf[4096];
+    std::string got;
+    while (true) {
+      ssize_t n = ::recv(sv[1], buf, sizeof buf, 0);
+      if (n <= 0) break;
+      got.append(buf, buf + n);
+    }
+    raw = std::move(got);
+  });
+  Request request;
+  request.method = method;
+  auto q = target.find('?');
+  request.path = q == std::string::npos ? target : target.substr(0, q);
+  request.query = q == std::string::npos ? std::string() : target.substr(q + 1);
+  if (!cookie.empty()) request.headers["cookie"] = cookie;
+  std::exception_ptr failed;
+  try {
+    handle(sv[0], request);
+  } catch (...) {
+    failed = std::current_exception();
+  }
+  ::shutdown(sv[0], SHUT_WR);
+  reader.join();
+  ::close(sv[0]);
+  ::close(sv[1]);
+  if (failed) std::rethrow_exception(failed);
+  iya_demo_flow::Answer answer;
+  auto head_end = raw.find("\r\n\r\n");
+  std::string head = head_end == std::string::npos ? raw : raw.substr(0, head_end);
+  answer.body = head_end == std::string::npos ? std::string() : raw.substr(head_end + 4);
+  auto line_end = head.find("\r\n");
+  std::string start = line_end == std::string::npos ? head : head.substr(0, line_end);
+  auto sp1 = start.find(' ');
+  auto sp2 = sp1 == std::string::npos ? std::string::npos : start.find(' ', sp1 + 1);
+  if (sp1 != std::string::npos) {
+    std::string code = sp2 == std::string::npos ? start.substr(sp1 + 1) : start.substr(sp1 + 1, sp2 - sp1 - 1);
+    answer.status = std::atoi(code.c_str());
+  }
+  size_t at = line_end == std::string::npos ? head.size() : line_end + 2;
+  while (at < head.size()) {
+    auto nl = head.find("\r\n", at);
+    std::string line = head.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+    auto colon = line.find(':');
+    if (colon != std::string::npos) {
+      std::string name = iya::saml::lower_copy(iya::saml::trim_copy(line.substr(0, colon)));
+      if (name == "location") answer.location = iya::saml::trim_copy(line.substr(colon + 1));
+    }
+    if (nl == std::string::npos) break;
+    at = nl + 2;
+  }
+  return answer;
+}
+
+void FlowShutdown() {
+  if (g_receiver) g_receiver->stop();
+  if (g_receiver_thread.joinable()) g_receiver_thread.join();
+  g_receiver.reset();
+  g_sp.reset();
+}
+#endif
+
 }  // namespace
 
+#ifdef IYA_SAML_DEMO_FLOW
+namespace iya_demo_flow {
+void Prepare(const std::string& config_path) { FlowPrepare(config_path); }
+std::string Seed(const std::string& username) { return FlowSeed(username); }
+Answer Call(const std::string& method, const std::string& target, const std::string& cookie) {
+  return FlowCall(method, target, cookie);
+}
+void Shutdown() { FlowShutdown(); }
+}  // namespace iya_demo_flow
+#endif
+
+#ifndef IYA_SAML_DEMO_NO_MAIN
 int main(int argc, char** argv) {
   try {
     configure(argc, argv);
@@ -961,3 +1182,4 @@ int main(int argc, char** argv) {
   g_receiver.reset();
   return 0;
 }
+#endif
