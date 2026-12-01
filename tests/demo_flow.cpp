@@ -657,10 +657,14 @@ void Run() {
   Need(events.body, "Request verification event", "verify button");
   Expect(CountOf(events.body, "class=\"log-item\"") == 0, "log item before verify\n" + Clip(events.body));
   auto pep0 = iya_demo_flow::Call("GET", "/?tab=pep", allowed);
-  NeedCount(pep0.body, "decisions", "0");
-  Need(pep0.body, "<th>holdsPolicy</th><td>true</td>", "policy held\n" + Clip(pep0.body));
-  Need(pep0.body, "<th>policyCount</th><td>1</td>", "one policy");
-  Need(pep0.body, "<th>lastError</th><td></td>", "last error\n" + Clip(pep0.body));
+  NeedCount(pep0.body, "Decisions", "0");
+  NeedCount(pep0.body, "Allowed", "0");
+  NeedCount(pep0.body, "Denied", "0");
+  Need(pep0.body, "id=\"pep-decisions\"", "decisions pane");
+  Need(pep0.body, "id=\"pep-cached-policy\"", "cached policy pane");
+  Need(pep0.body, "id=\"pep-the-pep\"", "the pep pane");
+  Need(pep0.body, "id=\"pep-control-plane\"", "control plane pane");
+  Need(pep0.body, "<th>Policies held</th><td>1</td>", "one policy\n" + Clip(pep0.body));
 
   auto posted = iya_demo_flow::Call("POST", "/signals/verify", allowed);
   Expect(posted.status == 303, "verify status " + std::to_string(posted.status) + "\n" + Clip(posted.body));
@@ -680,13 +684,17 @@ void Run() {
   Expect(write.status == 403, "allowed write " + std::to_string(write.status) + "\n" + Clip(write.body));
   Need(write.body, "<h1>Not allowed</h1>", "allowed write heading");
   auto pep1 = iya_demo_flow::Call("GET", "/?tab=pep", allowed);
-  NeedCount(pep1.body, "decisions", "3");
+  NeedCount(pep1.body, "Decisions", "3");
+  NeedCount(pep1.body, "Allowed", "2");
+  NeedCount(pep1.body, "Denied", "1");
 
   auto denied_home = iya_demo_flow::Call("GET", "/", denied);
   Expect(denied_home.status == 200, "denied home");
   Need(denied_home.body, "Policy enforcement", "denied policy tab");
   auto pep_same = iya_demo_flow::Call("GET", "/?tab=pep", denied);
-  NeedCount(pep_same.body, "decisions", "3");
+  NeedCount(pep_same.body, "Decisions", "3");
+  NeedCount(pep_same.body, "Allowed", "2");
+  NeedCount(pep_same.body, "Denied", "1");
 
   auto denied_attr = iya_demo_flow::Call("GET", "/attribute-protected", denied);
   Expect(denied_attr.status == 403, "denied attribute " + std::to_string(denied_attr.status) + "\n" + Clip(denied_attr.body));
@@ -696,8 +704,9 @@ void Run() {
   auto denied_write = iya_demo_flow::Call("POST", "/orders/42", denied);
   Expect(denied_write.status == 403, "denied order write " + std::to_string(denied_write.status) + "\n" + Clip(denied_write.body));
   auto pep2 = iya_demo_flow::Call("GET", "/?tab=pep", denied);
-  NeedCount(pep2.body, "decisions", "6");
-  Need(pep2.body, "<th>lastError</th><td></td>", "last error after decisions\n" + Clip(pep2.body));
+  NeedCount(pep2.body, "Decisions", "6");
+  NeedCount(pep2.body, "Allowed", "3");
+  NeedCount(pep2.body, "Denied", "3");
 }
 
 }  // namespace
