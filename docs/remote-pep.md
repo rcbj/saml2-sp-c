@@ -1,6 +1,6 @@
 # Using the iya-sts Remote PEP
 
-This library can ask iya-sts's authorization policy whether a signed-in person (a `SamlLogin` from the ACS) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `479688ba2a9214b7c39061937ea948a60eb00170` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a SAML sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. It does not reverse-proxy anything: your application asks, and answers the request itself. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
+This library can ask iya-sts's authorization policy whether a signed-in person (a `SamlLogin` from the ACS) may do something to a resource in your application, through an embedded **Remote PEP** (Policy Enforcement Point). The PEP itself is [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at commit `1d6a8a2875267c1f3df0e2bca970963ca261f9c6` (`iya::pep`, header `iya/pep.hpp`). This library builds it from your configuration, turns a SAML sign-in into the PEP's subject, and hands it policy-change events from its Shared Signals stream. It does not reverse-proxy anything: your application asks, and answers the request itself. The design is [iya-sts #1206](https://github.com/rcbj/iya-sts/issues/1206).
 
 The library always links `iya::pep`. The PEP is off unless `saml.json` has a `pep` object. A section that names no `mode` is `local`.
 
@@ -298,6 +298,6 @@ does steps 2 to 6 through the management API (a bare `--pep` is `local`): the se
 
 ## See also
 
-- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `479688ba2a9214b7c39061937ea948a60eb00170`: the PEP's own API.
+- [`iya-pep-c`](https://github.com/rcbj/iya-pep-c) at `1d6a8a2875267c1f3df0e2bca970963ca261f9c6`: the PEP's own API.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html), *An embedded PEP's application*.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.
