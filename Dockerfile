@@ -2,7 +2,7 @@
 # The demo image below does not run it.
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/ does not
@@ -16,15 +16,41 @@ COPY scripts scripts
 RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 FROM build AS test
+# auto: tests/tsan.sh skips the ThreadSanitizer run out loud where this kernel
+# cannot run TSan (vm.mmap_rnd_bits above 28 inside docker build). CI lowers
+# that sysctl and passes TSAN=required, so CI never skips it.
+ARG TSAN=auto
+RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
 RUN ctest --test-dir build --output-on-failure
+# The same suite built with ThreadSanitizer, the concurrency_* tests among it.
+RUN cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
+      "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
+      -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread -DCMAKE_SHARED_LINKER_FLAGS=-fsanitize=thread \
+ && cmake --build build-tsan -j \
+ && TSAN=$TSAN sh tests/tsan.sh build-tsan
 # The installed package, static and shared, consumed through find_package.
 RUN sh tests/package/check.sh iya_saml iya_saml IYA_SAML
+# The library without the embedded PEP (-DIYA_SAML_PEP=OFF): iya-pep-c is not
+# fetched, the suite runs without the PEP's tests, a pep section is refused at
+# load (TestThePepBuildOption), and the installed package needs no iya_pep.
+RUN cmake -S . -B build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_SAML_PEP=OFF \
+ && cmake --build build-nopep -j \
+ && test ! -e build-nopep/_deps/iya_pep-src \
+ && grep -q "define IYA_SAML_PEP 0" build-nopep/include/iya/saml_build.h \
+ && ctest --test-dir build-nopep --output-on-failure \
+ && cmake --install build-nopep --prefix /tmp/pkg-nopep >/dev/null \
+ && test -z "$(find /tmp/pkg-nopep -name 'libiya_pep*' -o -name 'iya_pepConfig.cmake')" \
+ && cmake -S tests/package -B /tmp/consumer-nopep -DCMAKE_PREFIX_PATH=/tmp/pkg-nopep \
+      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" >/dev/null \
+ && cmake --build /tmp/consumer-nopep >/dev/null \
+ && /tmp/consumer-nopep/consumer
 
 FROM debian:bookworm-slim
 # python3 and openssl run scripts/configure_iya_sts.py inside this image, where
 # the saml2-sp command makes the keys and the metadata.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 libxml2 zlib1g ca-certificates openssl python3 \
+    libssl3 libxml2 zlib1g ca-certificates openssl python3 git \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /src/build/saml2-sp /usr/local/bin/saml2-sp

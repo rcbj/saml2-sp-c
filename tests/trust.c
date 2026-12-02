@@ -30,6 +30,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -191,7 +192,7 @@ typedef struct TlsServer {
   int publish;  // answer GET /tls/server-certificate
   char* chain_pem;
   char* metadata;
-  volatile int stop;
+  atomic_int stop; /* read by serve_loop, set by tls_close */
   pthread_t thread;
 } TlsServer;
 

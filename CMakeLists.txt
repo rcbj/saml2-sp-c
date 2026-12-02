@@ -20,6 +20,10 @@ else()
 endif()
 option(IYA_SAML_BUILD_TESTS "Build the tests" ${IYA_SAML_TOP_LEVEL})
 option(IYA_SAML_BUILD_PROGRAMS "Build the demo and the command-line programs" ${IYA_SAML_TOP_LEVEL})
+# The embedded iya-sts PEP (iya-pep-c, pinned below), as Rust's optional `pep`
+# feature. OFF builds the library without it, and a configuration that carries
+# a pep section is then refused at load.
+option(IYA_SAML_PEP "Build the embedded iya-sts PEP (iya-pep-c)" ON)
 
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
@@ -28,6 +32,22 @@ find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(ZLIB REQUIRED)
+
+# The embedded PEP is iya-pep, fetched at this commit, never a branch. Its own
+# suite stays off; this tree's pep tests run whenever IYA_SAML_PEP is on.
+if(IYA_SAML_PEP)
+  include(FetchContent)
+  FetchContent_Declare(iya_pep
+    GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
+    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+  set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(iya_pep)
+  set(IYA_SAML_PEP_TARGET iya::pep)
+else()
+  set(IYA_SAML_PEP_TARGET)
+endif()
+# iya/saml_build.h tells a consumer (and the sources) whether the PEP is built in.
+configure_file(cmake/saml_build.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/iya/saml_build.h @ONLY)
 
 # Static or shared as BUILD_SHARED_LIBS says (static when it is unset).
 add_library(iya_saml
@@ -39,13 +59,15 @@ add_library(iya_saml
   src/protocol.cpp
   src/provider.cpp
   src/ssf.cpp
+  src/pep.cpp
   src/c_api.cpp)
 add_library(iya::saml ALIAS iya_saml)
 target_include_directories(iya_saml
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+         $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB)
+target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB ${IYA_SAML_PEP_TARGET})
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_saml PUBLIC cxx_std_17)
 set_target_properties(iya_saml PROPERTIES
@@ -53,7 +75,12 @@ set_target_properties(iya_saml PROPERTIES
   POSITION_INDEPENDENT_CODE ON
   VERSION ${PROJECT_VERSION}
   # 0.x: every minor version may break the ABI.
-  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR})
+  SOVERSION ${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}
+  # libiya_pep is installed beside this library. Debian's DT_RUNPATH on a
+  # consumer does not apply to a dependency of a dependency, so this library
+  # has to name its own directory. BUILD_RPATH stays CMake's, so ctest finds
+  # iya-pep under the FetchContent build tree.
+  INSTALL_RPATH "$ORIGIN")
 
 # The library, its public headers (include/ holds nothing else), and a CMake package:
 #   find_package(iya_saml REQUIRED)
@@ -64,6 +91,7 @@ install(TARGETS iya_saml EXPORT iya_samlTargets
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
   INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/include/iya/saml_build.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/iya)
 install(EXPORT iya_samlTargets NAMESPACE iya:: DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/iya_saml)
 configure_package_config_file(cmake/iya_samlConfig.cmake.in
   ${CMAKE_CURRENT_BINARY_DIR}/iya_samlConfig.cmake
@@ -133,7 +161,12 @@ set(SAML_CASES
   TestRefusesATransmitterWithoutPollDelivery
   TestStopWaitsForAnInFlightPoll
   TestConfigureScriptSignals
-  TestLiveStatusReportsTheSignInWithoutTokens)
+  TestLiveStatusReportsTheSignInWithoutTokens
+  TestProtectedPagesAskThePep
+  concurrency_users_sign_in
+  concurrency_one_time_assertion
+  concurrency_demo_users
+  concurrency_demo_session_revoked)
 foreach(name ${SAML_CASES})
   add_test(NAME ${name} COMMAND saml_tests ${name} $<TARGET_FILE:saml-demo>)
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
@@ -147,6 +180,40 @@ foreach(name ${TRUST_CASES})
   add_test(NAME ${name} COMMAND saml_trust_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
+# The receiver and the session index under concurrency (tests/concurrency_tests.cpp),
+# in either build; the Docker test stage runs them under ThreadSanitizer too.
+add_executable(concurrency_tests tests/concurrency_tests.cpp)
+target_include_directories(concurrency_tests PRIVATE src)
+target_link_libraries(concurrency_tests PRIVATE iya_saml OpenSSL::Crypto Threads::Threads)
+set(CONCURRENCY_CASES
+  concurrency_ssf_subject_order
+  concurrency_ssf_stop_during_start
+  concurrency_ssf_poll_versus_stop
+  concurrency_ssf_revoked_one_person
+  concurrency_session_index)
+foreach(name ${CONCURRENCY_CASES})
+  add_test(NAME ${name} COMMAND concurrency_tests ${name})
+  set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
+endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)
 set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
+# The C API's PEP calls in either build: with the PEP, without a section; without
+# it, a pep section refused at load and every decision Unavailable.
+add_executable(pep_build_test tests/pep_build_test.c)
+target_link_libraries(pep_build_test PRIVATE iya_saml)
+add_test(NAME TestThePepBuildOption COMMAND pep_build_test)
+set_tests_properties(TestThePepBuildOption PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 60)
+if(IYA_SAML_PEP)
+add_executable(pep_tests tests/pep_tests.cpp)
+target_include_directories(pep_tests PRIVATE src)
+target_link_libraries(pep_tests PRIVATE iya_saml OpenSSL::Crypto)
+add_test(NAME TestEmbeddedPep COMMAND pep_tests)
+set_tests_properties(TestEmbeddedPep PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 300)
+add_executable(saml_demo_flow_tests tests/demo_flow.cpp src/demo_main.cpp)
+target_include_directories(saml_demo_flow_tests PRIVATE src)
+target_compile_definitions(saml_demo_flow_tests PRIVATE IYA_SAML_DEMO_NO_MAIN IYA_SAML_DEMO_FLOW)
+target_link_libraries(saml_demo_flow_tests PRIVATE iya_saml OpenSSL::Crypto Threads::Threads)
+add_test(NAME demo_flow_matches_the_policy COMMAND saml_demo_flow_tests)
+set_tests_properties(demo_flow_matches_the_policy PROPERTIES TIMEOUT 180)
+endif()
 endif()

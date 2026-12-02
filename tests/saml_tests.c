@@ -19,6 +19,7 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <sys/select.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -678,7 +679,7 @@ typedef struct {
   char* store_art;
   char* store_xml;
   char resolved[512];
-  int stop;
+  atomic_int stop; /* read by the stub's thread, set by the test's */
 } Ars;
 
 static void http_write(int fd, int status, const char* type, const char* body) {
@@ -857,7 +858,7 @@ typedef struct {
   int acked_n;
   char erred[32][80];
   int erred_n;
-  int stop;
+  atomic_int stop; /* read by the stub's thread, set by the test's */
   char* jwk;
 } Tx;
 
@@ -1121,6 +1122,29 @@ static int list_has(char list[][80], int n, const char* want) {
   for (int i = 0; i < n; i++)
     if (strcmp(list[i], want) == 0) return 1;
   return 0;
+}
+
+/* The stub's thread writes these under tx->mu; the test reads them under it.
+   (A reply on a socket orders nothing as far as ThreadSanitizer can see.) */
+static int tx_acked(Tx* tx, const char* jti) {
+  pthread_mutex_lock(&tx->mu);
+  int found = list_has(tx->acked, tx->acked_n, jti);
+  pthread_mutex_unlock(&tx->mu);
+  return found;
+}
+
+static int tx_erred(Tx* tx, const char* jti) {
+  pthread_mutex_lock(&tx->mu);
+  int found = list_has(tx->erred, tx->erred_n, jti);
+  pthread_mutex_unlock(&tx->mu);
+  return found;
+}
+
+static int tx_created(Tx* tx) {
+  pthread_mutex_lock(&tx->mu);
+  int created = tx->created;
+  pthread_mutex_unlock(&tx->mu);
+  return created;
 }
 
 static int init_keys(void) {
@@ -2236,7 +2260,7 @@ static int test_shared(void) {
   iya_saml_receiver_stop(receiver);
   char stream[64];
   iya_saml_receiver_stream_id(receiver, stream, sizeof stream);
-  if (!rc && (tx->created != 1 || strcmp(stream, "s1") != 0)) rc = fail("stream");
+  if (!rc && (tx_created(tx) != 1 || strcmp(stream, "s1") != 0)) rc = fail("stream");
   track(receiver, "L-a1", "alice", "IDP-A1");
   track(receiver, "L-a2", "alice", "IDP-A2");
   track(receiver, "L-b1", "bob", "IDP-B1");
@@ -2258,18 +2282,18 @@ static int test_shared(void) {
   if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("poll2", &err);
   if (!rc && (seen.ended_n < 2 || strcmp(seen.ended[1], "L-a2") != 0)) rc = fail("ended alice");
   if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("poll3", &err);
-  if (!rc && (!list_has(tx->acked, tx->acked_n, j1) || !list_has(tx->acked, tx->acked_n, j2))) rc = fail("ack");
+  if (!rc && (!tx_acked(tx, j1) || !tx_acked(tx, j2))) rc = fail("ack");
   char* jmail = put_set(tx, iya_saml_event_uri("credential_compromise"), "{\"format\":\"email\",\"email\":\"BOB@example.com\"}", "\"credential_type\":\"password\"", NULL, "", "");
   if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("poll mail", &err);
   if (!rc && (seen.ended_n < 3 || strcmp(seen.ended[2], "L-b1") != 0)) rc = fail("email end");
   if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("poll4", &err);
-  if (!rc && !list_has(tx->acked, tx->acked_n, j3)) rc = fail("ack j3");
+  if (!rc && !tx_acked(tx, j3)) rc = fail("ack j3");
   iya_saml_receiver* again = iya_saml_receiver_new(tx->url, 0, on_end, &seen, on_log, &seen, &err);
   if (!rc && !again) rc = fail_err("again", &err);
   if (!rc && iya_saml_receiver_start(again, &err) != 0) rc = fail_err("again start", &err);
   if (again) iya_saml_receiver_stop(again);
   iya_saml_receiver_stream_id(again, stream, sizeof stream);
-  if (!rc && (tx->created != 1 || strcmp(stream, "s1") != 0)) rc = fail("reused");
+  if (!rc && (tx_created(tx) != 1 || strcmp(stream, "s1") != 0)) rc = fail("reused");
   iya_saml_receiver_free(again);
   iya_saml_receiver_free(receiver);
 
@@ -2290,7 +2314,7 @@ static int test_shared(void) {
   iya_saml_receiver_sessions_for_person(receiver, "urn:uuid:carol", sessions, sizeof sessions);
   if (!rc && (forged_seen.ended_n != 0 || strcmp(sessions, "L-c1") != 0)) rc = fail("carol kept");
   if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("err poll", &err);
-  if (!rc && (!list_has(tx->erred, tx->erred_n, forged) || !list_has(tx->erred, tx->erred_n, mis) || !list_has(tx->erred, tx->erred_n, foreign))) rc = fail("set errs");
+  if (!rc && (!tx_erred(tx, forged) || !tx_erred(tx, mis) || !tx_erred(tx, foreign))) rc = fail("set errs");
   iya_saml_receiver_free(receiver);
   free(forged);
   free(mis);
@@ -2316,8 +2340,8 @@ static int test_shared(void) {
   for (int i = 0; !rc && i < 3; i++) {
     if (iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("throw poll", &err);
   }
-  if (!rc && (!list_has(tx->acked, tx->acked_n, jd1) || !list_has(tx->acked, tx->acked_n, jd2))) rc = fail("throw ack");
-  if (!rc && (list_has(tx->erred, tx->erred_n, jd1) || list_has(tx->erred, tx->erred_n, jd2))) rc = fail("throw erred");
+  if (!rc && (!tx_acked(tx, jd1) || !tx_acked(tx, jd2))) rc = fail("throw ack");
+  if (!rc && (tx_erred(tx, jd1) || tx_erred(tx, jd2))) rc = fail("throw erred");
   int handler_log = 0, end_log = 0;
   for (int i = 0; i < throwing.errors_n; i++) {
     if (contains(throwing.errors[i], "handler for") && contains(throwing.errors[i], "credential-change")) handler_log = 1;
@@ -2680,9 +2704,9 @@ static int test_plain_loopback(void) {
 typedef struct {
   Tx* tx;
   iya_saml_receiver* receiver;
-  int start_done;
+  atomic_int start_done;
   int start_rc;
-  int stop_done;
+  atomic_int stop_done;
   iya_saml_error err;
 } StopState;
 
@@ -2702,7 +2726,9 @@ static void* stop_thread(void* arg) {
 
 static int test_stop_waits(void) {
   Tx* tx = start_tx();
+  pthread_mutex_lock(&tx->mu);
   tx->hold = 1;
+  pthread_mutex_unlock(&tx->mu);
   Seen seen;
   memset(&seen, 0, sizeof seen);
   iya_saml_error err;
@@ -2767,14 +2793,22 @@ static int test_configure_script(void) {
       "with_ssf.write_text(json.dumps({**raw, 'ssf': {'transmitter': 'https://localhost:8081'}}))\n"
       "files = mod.files_of(str(with_ssf))\n"
       "assert files.ssf_transmitter == 'https://localhost:8081', files.ssf_transmitter\n"
-      "calls = mod.ssf_calls(files, 'https://localhost:8081', 'PEM')\n"
+      "calls = mod.ssf_calls(files, 'https://localhost:8081')\n"
       "paths = [call['path'].replace('https://localhost:8081/admin-api', '') for call in calls]\n"
-      "assert paths == ['/applications/add', '/roles/add-member', '/tls/trust/add', '/applications/add-certificate'], paths\n"
+      "assert paths == ['/applications/add', '/roles/add-member'], paths\n"
       "assert calls[0]['body'] == {'application': 'http://localhost:3000/saml/metadata', 'attribute': 'oauthAllowedScope', 'value': 'ssf.manage'}\n"
       "assert calls[1]['body'] == {'role': 'SSF_MANAGE', 'kind': 'application', 'member': 'http://localhost:3000/saml/metadata'}\n"
-      "assert any(call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(files, 'https://localhost:8081', '', 'x'))\n"
+      "client = mod.ssf_client_plan(files, 'https://localhost:8081')\n"
+      "client_paths = [call['path'] for call in client]\n"
+      "assert any(path.endswith('/applications/issue-tls-client-certificate') for path in client_paths), client_paths\n"
+      "assert not any(path.endswith('/tls/trust/add') or path.endswith('/applications/add-certificate') for path in client_paths), client_paths\n"
+      "assert client[1]['body']['label'] == 'saml2-sp-c demo SSF'\n"
+      "planned = mod.plan_for(files, 'https://localhost:8081', '', 'x')\n"
+      "assert any(call['path'].endswith('/applications/issue-tls-client-certificate') for call in planned)\n"
+      "assert not any(call['path'].endswith('/users/set-attribute') for call in planned)\n"
+      "assert any(call['path'].endswith('/users/set-attribute') for call in mod.plan_for(files, 'https://localhost:8081', 'saml-demo-user', 'x'))\n"
       "plain = mod.files_of(str(folder / 'saml.json'))\n"
-      "assert not any(call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(plain, 'https://localhost:8081', '', 'x'))\n"
+      "assert not any(call['path'].endswith('/applications/issue-tls-client-certificate') or call['path'].endswith('/applications/add-certificate') for call in mod.plan_for(plain, 'https://localhost:8081', '', 'x'))\n"
       "off = folder / 'saml-signals-off.json'\n"
       "off.write_text(json.dumps({**raw, 'signals': False, 'ssf': {'transmitter': 'https://localhost:8081'}}))\n"
       "files = mod.files_of(str(off))\n"
@@ -2782,7 +2816,7 @@ static int test_configure_script(void) {
       "assert files.entity_id == 'http://localhost:3000/saml/metadata'\n"
       "import re\n"
       "def re_path(path):\n"
-      "    return re.search(r'/applications/add$|/roles/add-member|/tls/trust/add|/applications/add-certificate', path) is not None\n"
+      "    return re.search(r'/applications/add$|/roles/add-member|/applications/issue-tls-client-certificate|/tls/trust/add|/applications/add-certificate', path) is not None\n"
       "assert not any(re_path(call['path']) for call in mod.plan_for(files, 'https://localhost:8081', '', 'x'))\n"
       "bare = folder / 'saml-signals-off-no-tx.json'\n"
       "bare.write_text(json.dumps({**raw, 'signals': False, 'ssf': {}}))\n"
@@ -2794,7 +2828,10 @@ static int test_configure_script(void) {
       "except SystemExit as err:\n"
       "    assert 'signals must be true or false' in str(err)\n"
       "else:\n"
-      "    raise SystemExit('signals no was accepted')\n";
+      "    raise SystemExit('signals no was accepted')\n"
+      "assert mod.SP_CERT_CN == 'saml2-sp-c demo SP'\n"
+      "assert mod.SSF_CLIENT_LABEL == 'saml2-sp-c demo SSF'\n"
+      "assert 'localhost' not in mod.SP_CERT_CN and 'localhost' not in mod.SSF_CLIENT_LABEL\n";
   pid_t pid = fork();
   if (pid == 0) {
     execlp("python3", "python3", "-c", script, "scripts/configure_iya_sts.py", dir, (char*)NULL);
@@ -2967,6 +3004,489 @@ static int test_live_status(void) {
   return rc;
 }
 
+// The demo's protected pages. Signed out they are 401. Signed in, with no pep
+// section, the PEP is Unavailable, and that is a 403, never a 200.
+static int test_protected_pages(void) {
+  if (!demo_binary) return fail("the saml-demo path is required");
+  char dir[] = "/tmp/saml-pages-XXXXXX";
+  if (!mkdtemp(dir)) return fail("mkdtemp");
+  char path[256];
+  snprintf(path, sizeof path, "%s/saml.json", dir);
+  char* json = config_json("\"allowUnsolicited\":true", "");
+  FILE* file = fopen(path, "w");
+  if (!file) return fail("write");
+  fputs(json, file);
+  fclose(file);
+  free(json);
+  int port = free_port();
+  pid_t pid = fork();
+  if (pid == 0) {
+    char port_text[16];
+    snprintf(port_text, sizeof port_text, "%d", port);
+    setenv("PORT", port_text, 1);
+    setenv("SAML_CONFIG", path, 1);
+    unsetenv("PUBLIC_URL");
+    freopen("/dev/null", "w", stdout);
+    execl(demo_binary, demo_binary, (char*)NULL);
+    _exit(127);
+  }
+  int rc = 0;
+  char* health = NULL;
+  for (int i = 0; i < 100 && !(health && strstr(health, "\r\n\r\nok")); i++) {
+    free(health);
+    usleep(100000);
+    health = demo_request(port, "GET", "/healthz", "", "");
+  }
+  if (!health || !strstr(health, "\r\n\r\nok")) rc = fail("the demo did not answer /healthz");
+  free(health);
+  const char* pages[] = {"/attribute-protected", "/orders/42"};
+  for (int i = 0; !rc && i < 2; i++) {
+    char* out = demo_request(port, "GET", pages[i], "", "");
+    if (!out || strncmp(out, "HTTP/1.1 401", 12) != 0) rc = fail(out ? out : pages[i]);
+    free(out);
+  }
+  if (!rc) {
+    char* out = demo_request(port, "GET", "/pep-status", "", "");
+    if (!out || strncmp(out, "HTTP/1.1 401", 12) != 0) rc = fail(out ? out : "/pep-status");
+    free(out);
+  }
+  char* xml = NULL;
+  char* reply = NULL;
+  if (!rc) {
+    ResponseOpt opt = {0};
+    opt.sign = 1;
+    xml = response_xml(opt);
+    char* encoded = b64((const unsigned char*)xml, strlen(xml));
+    char* escaped = uri_escape(encoded);
+    size_t cap = strlen(escaped) + 32;
+    char* form = malloc(cap);
+    snprintf(form, cap, "SAMLResponse=%s", escaped);
+    reply = demo_request(port, "POST", "/saml/acs", "Content-Type: application/x-www-form-urlencoded\r\n", form);
+    free(form);
+    free(escaped);
+    free(encoded);
+    if (!reply || strncmp(reply, "HTTP/1.1 303", 12) != 0) rc = fail(reply ? reply : "acs");
+  }
+  char sid[256] = "";
+  if (!rc) {
+    set_cookie_value(reply, "sid", sid, sizeof sid);
+    if (!sid[0]) rc = fail("no sid cookie");
+  }
+  if (!rc) {
+    char cookie[320];
+    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+    for (int i = 0; !rc && i < 2; i++) {
+      char* out = demo_request(port, "GET", pages[i], cookie, "");
+      if (!out || strncmp(out, "HTTP/1.1 403", 12) != 0) rc = fail(out ? out : pages[i]);
+      else if (!contains(out, "no pep section is configured")) rc = fail(out);
+      else if (!strcasestr(out, "content-security-policy: default-src 'none'")) rc = fail(out);
+      free(out);
+    }
+    char* home = rc ? NULL : demo_request(port, "GET", "/", cookie, "");
+    if (!rc && (!home || !contains(home, "href=\"/attribute-protected\"") || !contains(home, "href=\"/orders/42\""))) rc = fail(home ? home : "/");
+    if (!rc && (!home || !contains(home, "role=\"tablist\"") || !contains(home, ">Identity<") ||
+                !contains(home, "CAEP &amp; RISC events") || !contains(home, ">Policy enforcement<")))
+      rc = fail(home ? home : "/");
+    free(home);
+  }
+  free(reply);
+  free(xml);
+  kill(pid, SIGTERM);
+  int status = 0;
+  waitpid(pid, &status, 0);
+  unlink(path);
+  rmdir(dir);
+  return rc;
+}
+
+/* ---------------------------------------------------------------------------
+   Concurrency: several people signing in at once, one assertion offered on
+   many threads, and the demo serving several browsers (cookie jars) at once.
+   Threads start together at a barrier and repeat for several rounds.
+   --------------------------------------------------------------------------- */
+
+static const char* kPersonAttribute = "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier";
+
+/* A signed Response, unsolicited, for name_id, whose person attribute (the
+   receiver's subject) is person. */
+static char* user_response(const char* name_id, const char* person) {
+  char extra[512];
+  snprintf(extra, sizeof extra, "<saml:Attribute Name=\"%s\"><saml:AttributeValue>%s</saml:AttributeValue></saml:Attribute>", kPersonAttribute,
+           person);
+  AssertionOpt made = {0};
+  made.name_id = name_id;
+  made.extra = extra;
+  char* assertion = signed_assertion(made, NULL);
+  if (!assertion) return NULL;
+  ResponseOpt opt = {0};
+  opt.sign = 1;
+  opt.assertion = assertion;
+  opt.has_assertion = 1;
+  char* xml = response_xml(opt);
+  free(assertion);
+  return xml;
+}
+
+typedef struct {
+  iya_saml_sp* sp;
+  pthread_barrier_t* barrier;
+  const char* body;
+  char want[96];
+  atomic_int* ok;
+  atomic_int* wrong;
+} AcsJob;
+
+static void* acs_thread(void* arg) {
+  AcsJob* job = arg;
+  iya_saml_error err;
+  memset(&err, 0, sizeof err);
+  iya_saml_acs_result login;
+  memset(&login, 0, sizeof login);
+  pthread_barrier_wait(job->barrier);
+  int rc = iya_saml_acs(job->sp, "POST", "/saml/acs", job->body, NULL, 0, &login, &err);
+  if (rc == 0) {
+    atomic_fetch_add(job->ok, 1);
+    if (job->want[0] && (!login.name_id || strcmp(login.name_id, job->want) != 0)) atomic_fetch_add(job->wrong, 1);
+  } else if (job->want[0] || strcmp(err.code, "replay") != 0) {
+    /* A person's own response refused, or a copy refused for anything but replay. */
+    printf("acs refused (%s): %s\n", err.code, err.message);
+    atomic_fetch_add(job->wrong, 1);
+  }
+  iya_saml_login_free(&login);
+  return NULL;
+}
+
+/* Sixteen people sign in through one service provider at once, ten rounds.
+   Each gets their own NameID back, and no one is refused. */
+static int test_concurrent_users(void) {
+  enum { kThreads = 16, kRounds = 10 };
+  iya_saml_error err;
+  memset(&err, 0, sizeof err);
+  iya_saml_sp* sp = must_sp("\"allowUnsolicited\":true", "", &err);
+  if (!sp) return fail_err("create", &err);
+  int rc = 0;
+  for (int round = 0; round < kRounds && !rc; round++) {
+    pthread_barrier_t barrier;
+    pthread_barrier_init(&barrier, NULL, kThreads);
+    atomic_int ok = 0;
+    atomic_int wrong = 0;
+    AcsJob jobs[kThreads];
+    char* bodies[kThreads];
+    pthread_t threads[kThreads];
+    for (int t = 0; t < kThreads; t++) {
+      char name[64];
+      char person[96];
+      snprintf(name, sizeof name, "user-%d-%d", round, t);
+      snprintf(person, sizeof person, "urn:uuid:%s", name);
+      char* xml = user_response(name, person);
+      bodies[t] = post_body(xml, NULL);
+      free(xml);
+      jobs[t].sp = sp;
+      jobs[t].barrier = &barrier;
+      jobs[t].body = bodies[t];
+      snprintf(jobs[t].want, sizeof jobs[t].want, "%s", name);
+      jobs[t].ok = &ok;
+      jobs[t].wrong = &wrong;
+    }
+    for (int t = 0; t < kThreads; t++) pthread_create(&threads[t], NULL, acs_thread, &jobs[t]);
+    for (int t = 0; t < kThreads; t++) pthread_join(threads[t], NULL);
+    for (int t = 0; t < kThreads; t++) free(bodies[t]);
+    pthread_barrier_destroy(&barrier);
+    if (atomic_load(&ok) != kThreads || atomic_load(&wrong) != 0) {
+      printf("FAIL round %d: %d of %d signed in, %d wrong\n", round, atomic_load(&ok), kThreads, atomic_load(&wrong));
+      rc = 1;
+    }
+  }
+  iya_saml_sp_free(sp);
+  return rc;
+}
+
+/* One response offered on eight threads at once: its assertion is accepted
+   exactly once, and every other copy is a replay. Thirty rounds. */
+static int test_concurrent_one_time(void) {
+  enum { kThreads = 8, kRounds = 30 };
+  iya_saml_error err;
+  memset(&err, 0, sizeof err);
+  iya_saml_sp* sp = must_sp("\"allowUnsolicited\":true", "", &err);
+  if (!sp) return fail_err("create", &err);
+  int rc = 0;
+  for (int round = 0; round < kRounds && !rc; round++) {
+    char* xml = user_response("alice-1234", "urn:uuid:alice");
+    char* body = post_body(xml, NULL);
+    free(xml);
+    pthread_barrier_t barrier;
+    pthread_barrier_init(&barrier, NULL, kThreads);
+    atomic_int ok = 0;
+    atomic_int wrong = 0;
+    AcsJob jobs[kThreads];
+    pthread_t threads[kThreads];
+    for (int t = 0; t < kThreads; t++) {
+      jobs[t].sp = sp;
+      jobs[t].barrier = &barrier;
+      jobs[t].body = body;
+      jobs[t].want[0] = '\0';
+      jobs[t].ok = &ok;
+      jobs[t].wrong = &wrong;
+      pthread_create(&threads[t], NULL, acs_thread, &jobs[t]);
+    }
+    for (int t = 0; t < kThreads; t++) pthread_join(threads[t], NULL);
+    pthread_barrier_destroy(&barrier);
+    free(body);
+    if (atomic_load(&ok) != 1 || atomic_load(&wrong) != 0) {
+      printf("FAIL round %d: accepted %d times, %d refusals were not replays\n", round, atomic_load(&ok), atomic_load(&wrong));
+      rc = 1;
+    }
+  }
+  iya_saml_sp_free(sp);
+  return rc;
+}
+
+typedef struct {
+  pid_t pid;
+  int port;
+  char dir[64];
+  char path[128];
+} Demo;
+
+/* Starts saml-demo on a free port with the test configuration plus extra. */
+static int demo_start(Demo* demo, const char* extra) {
+  memset(demo, 0, sizeof *demo);
+  if (!demo_binary) return fail("the saml-demo path is required");
+  snprintf(demo->dir, sizeof demo->dir, "/tmp/saml-conc-XXXXXX");
+  if (!mkdtemp(demo->dir)) return fail("mkdtemp");
+  snprintf(demo->path, sizeof demo->path, "%s/saml.json", demo->dir);
+  char* json = config_json(extra, "");
+  FILE* file = fopen(demo->path, "w");
+  if (!file) return fail("write");
+  fputs(json, file);
+  fclose(file);
+  free(json);
+  demo->port = free_port();
+  demo->pid = fork();
+  if (demo->pid == 0) {
+    char port_text[16];
+    snprintf(port_text, sizeof port_text, "%d", demo->port);
+    setenv("PORT", port_text, 1);
+    setenv("SAML_CONFIG", demo->path, 1);
+    unsetenv("PUBLIC_URL");
+    freopen("/dev/null", "w", stdout);
+    execl(demo_binary, demo_binary, (char*)NULL);
+    _exit(127);
+  }
+  char* health = NULL;
+  for (int i = 0; i < 100 && !(health && strstr(health, "\r\n\r\nok")); i++) {
+    free(health);
+    usleep(100000);
+    health = demo_request(demo->port, "GET", "/healthz", "", "");
+  }
+  int ok = health && strstr(health, "\r\n\r\nok");
+  free(health);
+  return ok ? 0 : fail("the demo did not answer /healthz");
+}
+
+static void demo_end(Demo* demo) {
+  if (demo->pid > 0) {
+    kill(demo->pid, SIGTERM);
+    int status = 0;
+    waitpid(demo->pid, &status, 0);
+  }
+  unlink(demo->path);
+  rmdir(demo->dir);
+}
+
+/* Signs name_id in to the demo; the sid cookie, or "" . */
+static void demo_sign_in(int port, const char* name_id, const char* person, char* sid, size_t cap) {
+  sid[0] = '\0';
+  char* xml = user_response(name_id, person);
+  if (!xml) return;
+  char* encoded = b64((const unsigned char*)xml, strlen(xml));
+  char* escaped = uri_escape(encoded);
+  size_t room = strlen(escaped) + 32;
+  char* form = malloc(room);
+  snprintf(form, room, "SAMLResponse=%s", escaped);
+  char* reply = demo_request(port, "POST", "/saml/acs", "Content-Type: application/x-www-form-urlencoded\r\n", form);
+  if (reply && strncmp(reply, "HTTP/1.1 303", 12) == 0) set_cookie_value(reply, "sid", sid, cap);
+  free(reply);
+  free(form);
+  free(escaped);
+  free(encoded);
+  free(xml);
+}
+
+/* The /live-status body for sid ("" for none); the caller frees it. */
+static char* demo_status(int port, const char* sid) {
+  char cookie[320] = "";
+  if (sid && sid[0]) snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+  char* out = demo_request(port, "GET", "/live-status", cookie, "");
+  char* body = dup_str(response_body(out));
+  free(out);
+  return body;
+}
+
+static int signed_in_as(int port, const char* sid, const char* name_id) {
+  char* body = demo_status(port, sid);
+  char want[128];
+  snprintf(want, sizeof want, "\"subject\":\"%s\"", name_id);
+  int yes = contains(body, "\"signedIn\":true") && contains(body, want);
+  free(body);
+  return yes;
+}
+
+typedef struct {
+  int port;
+  int index;
+  pthread_barrier_t* barrier;
+  char sid[256];
+  atomic_int* wrong;
+} DemoUser;
+
+static void* demo_user_thread(void* arg) {
+  DemoUser* user = arg;
+  char name[64];
+  char person[96];
+  snprintf(name, sizeof name, "browser-%d", user->index);
+  snprintf(person, sizeof person, "urn:uuid:browser-%d", user->index);
+  pthread_barrier_wait(user->barrier);
+  demo_sign_in(user->port, name, person, user->sid, sizeof user->sid);
+  if (!user->sid[0]) {
+    printf("FAIL %s did not sign in\n", name);
+    atomic_fetch_add(user->wrong, 1);
+    return NULL;
+  }
+  pthread_barrier_wait(user->barrier);
+  for (int i = 0; i < 5; i++) {
+    if (!signed_in_as(user->port, user->sid, name)) {
+      printf("FAIL %s does not see their own session\n", name);
+      atomic_fetch_add(user->wrong, 1);
+    }
+  }
+  return NULL;
+}
+
+/* Eight browsers, each with its own cookie jar, sign in to the demo at once
+   and read their status at once, while another client holds a connection
+   open and sends nothing. Each sees only their own session; one signing out
+   leaves the others signed in. The demo used to serve one connection at a
+   time with no receive timeout, so the idle client stopped everybody. */
+static int test_concurrent_demo_users(void) {
+  enum { kUsers = 8 };
+  Demo demo;
+  int rc = demo_start(&demo, "\"allowUnsolicited\":true");
+  int idle = -1;
+  if (!rc) {
+    idle = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)demo.port);
+    if (connect(idle, (struct sockaddr*)&addr, sizeof addr) != 0) rc = fail("idle connect");
+    send(idle, "GET /", 5, MSG_NOSIGNAL);
+    usleep(200000);
+  }
+  DemoUser users[kUsers];
+  pthread_t threads[kUsers];
+  atomic_int wrong = 0;
+  pthread_barrier_t barrier;
+  pthread_barrier_init(&barrier, NULL, kUsers);
+  if (!rc) {
+    for (int i = 0; i < kUsers; i++) {
+      memset(&users[i], 0, sizeof users[i]);
+      users[i].port = demo.port;
+      users[i].index = i;
+      users[i].barrier = &barrier;
+      users[i].wrong = &wrong;
+      pthread_create(&threads[i], NULL, demo_user_thread, &users[i]);
+    }
+    for (int i = 0; i < kUsers; i++) pthread_join(threads[i], NULL);
+    if (atomic_load(&wrong) != 0) rc = fail("a browser saw the wrong session, or none");
+  }
+  if (!rc) {
+    char cookie[320];
+    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", users[0].sid);
+    char* out = demo_request(demo.port, "POST", "/logout", cookie, "");
+    if (!out || strncmp(out, "HTTP/1.1 303", 12) != 0) rc = fail(out ? out : "logout");
+    free(out);
+    char* gone = demo_status(demo.port, users[0].sid);
+    if (!rc && !contains(gone, "\"signedIn\":false")) rc = fail(gone);
+    free(gone);
+    for (int i = 1; !rc && i < kUsers; i++) {
+      char name[64];
+      snprintf(name, sizeof name, "browser-%d", i);
+      if (!signed_in_as(demo.port, users[i].sid, name)) rc = fail("another browser's sign-out ended this one");
+    }
+  }
+  pthread_barrier_destroy(&barrier);
+  if (idle >= 0) close(idle);
+  demo_end(&demo);
+  return rc;
+}
+
+/* Waits up to ten seconds for the demo to report the event jti. */
+static int demo_saw(int port, const char* jti) {
+  for (int i = 0; i < 100; i++) {
+    char* body = demo_status(port, "");
+    int seen = contains(body, jti);
+    free(body);
+    if (seen) return 1;
+    usleep(100000);
+  }
+  return 0;
+}
+
+/* The demo's Shared Signals receiver against the stub transmitter. A
+   session-revoked event that names no tracked IdP session ends the sessions
+   of the person it names and nobody else's. The demo used to end "its one
+   session" whoever that was, and nothing at all once two people were signed in. */
+static int test_concurrent_demo_revoked(void) {
+  Tx* tx = start_tx();
+  char extra[512];
+  snprintf(extra, sizeof extra, "\"allowUnsolicited\":true,\"ssf\":{\"transmitter\":\"%s\",\"pollIntervalMs\":100}", tx->url);
+  Demo demo;
+  int rc = demo_start(&demo, extra);
+  char bob[256] = "";
+  char alice[256] = "";
+  if (!rc) {
+    demo_sign_in(demo.port, "bob-1", "urn:uuid:bob", bob, sizeof bob);
+    if (!bob[0]) rc = fail("bob did not sign in");
+  }
+  int polling = 0;
+  for (int i = 0; !rc && i < 100 && !polling; i++) {
+    char* body = demo_status(demo.port, "");
+    polling = contains(body, "polling stream");
+    free(body);
+    if (!polling) usleep(100000);
+  }
+  if (!rc && !polling) rc = fail("the demo's receiver did not start");
+  char subject[512];
+  snprintf(subject, sizeof subject,
+           "{\"format\":\"complex\",\"user\":{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:alice\"},\"session\":{\"format\":\"opaque\",\"id\":\"IDP-NOT-TRACKED\"}}",
+           tx->url);
+  if (!rc) {
+    /* Only bob is signed in; the event is about alice. */
+    char* jti = put_set(tx, iya_saml_event_uri("session_revoked"), subject, NULL, NULL, "", "");
+    if (!demo_saw(demo.port, jti)) rc = fail("the demo did not receive the first session-revoked");
+    if (!rc && !signed_in_as(demo.port, bob, "bob-1")) rc = fail("a session-revoked about alice ended bob's only session");
+    free(jti);
+  }
+  if (!rc) {
+    demo_sign_in(demo.port, "alice-1", "urn:uuid:alice", alice, sizeof alice);
+    if (!alice[0]) rc = fail("alice did not sign in");
+  }
+  if (!rc) {
+    /* Both are signed in; the event is about alice. */
+    char* jti = put_set(tx, iya_saml_event_uri("session_revoked"), subject, NULL, NULL, "", "");
+    if (!demo_saw(demo.port, jti)) rc = fail("the demo did not receive the second session-revoked");
+    for (int i = 0; !rc && i < 50 && signed_in_as(demo.port, alice, "alice-1"); i++) usleep(100000);
+    if (!rc && signed_in_as(demo.port, alice, "alice-1")) rc = fail("a session-revoked about alice left alice signed in");
+    if (!rc && !signed_in_as(demo.port, bob, "bob-1")) rc = fail("a session-revoked about alice ended bob's session");
+    free(jti);
+  }
+  demo_end(&demo);
+  stop_tx(tx);
+  return rc;
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     fprintf(stderr, "test name required\n");
@@ -2975,6 +3495,7 @@ int main(int argc, char** argv) {
   if (init_keys() != 0) return 1;
   const char* name = argv[1];
   if (argc > 2) demo_binary = argv[2];
+  if (strcmp(name, "TestProtectedPagesAskThePep") == 0) return test_protected_pages();
   if (strcmp(name, "TestRefusesAConfigurationWithoutAKeyOrWithAnotherCertificate") == 0) return test_refuses_config();
   if (strcmp(name, "TestReadsTheIdentityProviderFromItsMetadata") == 0) return test_reads_idp() || test_plain_metadata() || test_plain_loopback() || test_whitespace_urls();
   if (strcmp(name, "TestWritesMetadataWithASignedRequestsKeyAndTheAcsOnAllThreeBindings") == 0) return test_metadata();
@@ -3021,6 +3542,10 @@ int main(int argc, char** argv) {
   if (strcmp(name, "TestRefusesAUrlWithWhitespaceOrAControlCharacterWithoutConnecting") == 0) return test_whitespace_urls();
   if (strcmp(name, "TestConfigureScriptSignals") == 0) return test_configure_script();
   if (strcmp(name, "TestLiveStatusReportsTheSignInWithoutTokens") == 0) return test_live_status();
+  if (strcmp(name, "concurrency_users_sign_in") == 0) return test_concurrent_users();
+  if (strcmp(name, "concurrency_one_time_assertion") == 0) return test_concurrent_one_time();
+  if (strcmp(name, "concurrency_demo_users") == 0) return test_concurrent_demo_users();
+  if (strcmp(name, "concurrency_demo_session_revoked") == 0) return test_concurrent_demo_revoked();
   fprintf(stderr, "unknown test %s\n", name);
   return 2;
 }

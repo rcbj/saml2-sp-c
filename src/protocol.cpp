@@ -312,6 +312,13 @@ std::string b64_fields(const std::string& value) {
 
 }  // namespace
 
+std::string expand_placeholder(std::string value) { return expand_value(std::move(value)); }
+
+std::string material_text(const std::string& raw, const std::string& base, const std::string& what) {
+  std::filesystem::path root = base.empty() ? std::filesystem::current_path() : std::filesystem::path(base);
+  return material(raw, root, what);
+}
+
 std::vector<X509*> IdpInfo::cert_ptrs() const {
   std::vector<X509*> out;
   for (const auto& cert : certs) out.push_back(cert.cert);
@@ -406,6 +413,7 @@ ResolvedConfig resolve_config(const Json& config, const std::string& base_dir) {
   if (const Json* raw = config.find("idpCa"); raw && raw->type == Json::Type::String && !raw->text.empty()) out.idp_ca = material(raw->text, base, "idpCa");
   if (const Json* raw = config.find("idpEntityId"); raw && raw->type == Json::Type::String && !raw->text.empty()) out.idp_entity_id = raw->text;
   if (const Json* raw = config.find("nameIdFormat"); raw && raw->type == Json::Type::String && !raw->text.empty()) out.name_id_format = raw->text;
+  fill_pep_and_ssf(out, config, base.string());
   return out;
 }
 

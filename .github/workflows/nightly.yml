@@ -19,7 +19,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # ThreadSanitizer needs vm.mmap_rnd_bits at 28 (the runner's is 32).
+      - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Unit suite
-        run: docker build --target test .
+        run: docker build --target test --build-arg TSAN=required .
       - name: Live iya-sts
         run: python3 scripts/live_iya_sts.py

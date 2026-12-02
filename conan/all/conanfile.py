@@ -5,6 +5,7 @@ from conan.errors import ConanInvalidConfiguration
 from conan.tools.build import check_min_cppstd, stdcpp_library
 from conan.tools.cmake import CMake, CMakeDeps, CMakeToolchain, cmake_layout
 from conan.tools.files import copy, get, rmdir
+from conan.tools.scm import Version
 
 required_conan_version = ">=2.1"
 
@@ -21,12 +22,25 @@ class IyaSaml2SpConan(ConanFile):
     options = {
         "shared": [True, False],
         "fPIC": [True, False],
+        # The embedded iya-sts PEP (iya-pep-c, pinned to a commit by
+        # CMakeLists.txt). False builds the library without it, and a
+        # configuration with a pep section is then refused at load.
+        "pep": [True, False],
     }
     default_options = {
         "shared": False,
         "fPIC": True,
+        "pep": True,
     }
     implements = ["auto_shared_fpic"]
+
+    def config_options(self):
+        # Defining config_options replaces auto_shared_fpic's, so do its part here.
+        if self.settings.os == "Windows":
+            self.options.rm_safe("fPIC")
+        # The pep option, and libiya_pep, arrived in 0.2.0.
+        if Version(self.version) < "0.2.0":
+            del self.options.pep
 
     def layout(self):
         cmake_layout(self, src_folder="src")
@@ -52,6 +66,8 @@ class IyaSaml2SpConan(ConanFile):
         tc = CMakeToolchain(self)
         tc.cache_variables["IYA_SAML_BUILD_TESTS"] = False
         tc.cache_variables["IYA_SAML_BUILD_PROGRAMS"] = False
+        if self.options.get_safe("pep") is not None:
+            tc.cache_variables["IYA_SAML_PEP"] = bool(self.options.pep)
         tc.generate()
         CMakeDeps(self).generate()
 
@@ -69,7 +85,8 @@ class IyaSaml2SpConan(ConanFile):
     def package_info(self):
         self.cpp_info.set_property("cmake_file_name", "iya_saml")
         self.cpp_info.set_property("cmake_target_name", "iya::saml")
-        self.cpp_info.libs = ["iya_saml"]
+        # libiya_pep is installed beside libiya_saml, which links it.
+        self.cpp_info.libs = ["iya_saml", "iya_pep"] if self.options.get_safe("pep") else ["iya_saml"]
         if self.settings.os in ["Linux", "FreeBSD"]:
             self.cpp_info.system_libs.append("pthread")
         if not self.options.shared:
