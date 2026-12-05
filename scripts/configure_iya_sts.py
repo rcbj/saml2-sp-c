@@ -431,6 +431,26 @@ def certificate_sha256(pem_text: str) -> str:
     return hashlib.sha256(ssl.PEM_cert_to_DER_cert(blocks[0])).hexdigest()
 
 
+def wait_until_readable(path, label, seconds=None):
+    """Poll until path is a non-empty file. The realm writes the Shared Signals
+    client certificate after the application exists. SSF_CLIENT_WAIT_SECONDS
+    overrides the bound; 0 checks once."""
+    import time
+    if seconds is None:
+        seconds = float(os.environ.get("SSF_CLIENT_WAIT_SECONDS", "30"))
+    target = Path(path)
+    deadline = time.monotonic() + max(float(seconds), 0)
+    while True:
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{label} was not a readable file ({target})")
+        time.sleep(0.2)
+
+
 def ssf_client_paths(config_path: str) -> dict:
     raw = json.loads(Path(config_path).read_text(encoding="utf-8"))
     ssf = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
@@ -777,6 +797,9 @@ def main(argv: list[str] | None = None) -> None:
             return _json(f"{base}/admin-api{path}", ca, "GET", {"accept": "application/json", "authorization": f"Bearer {token}"})
 
         issue_ssf_client_certificate(api, get_page, files, args.config)
+        issued = ssf_client_paths(args.config)
+        wait_until_readable(issued["key"], "ssf.clientKey")
+        wait_until_readable(issued["cert"], "ssf.clientCertificate")
         retire_sp_trust(call, files, args.config)
         print(f"Shared Signals: {files.entity_id} holds SSF_MANAGE and authenticates to /ssf/* by mutual TLS with the "
               "TLS client certificate the realm issued it (ssf.clientCertificate), not the SAML key pair.")
