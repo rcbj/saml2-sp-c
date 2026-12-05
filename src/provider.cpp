@@ -843,7 +843,8 @@ std::string metadata_for_config(const std::string& path, const std::string& enti
   Json parsed = parse_json(buffer.str());
   std::vector<std::pair<std::string, Json>> kept;
   for (auto& field : parsed.fields) {
-    if (field.first == "idpCa") continue;
+    // The metadata is the SP key pair only. The SSF client certificate may not exist yet.
+    if (field.first == "idpCa" || field.first == "ssf") continue;
     if (field.first == "entityId" && !entity_id.empty()) {
       field.second.type = Json::Type::String;
       field.second.text = entity_id;

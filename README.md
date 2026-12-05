@@ -2,7 +2,7 @@
 
 Server-side SAML 2.0 service provider with CAEP and RISC for C and C++. The protocol is implemented once, in C++17. The C header declares the same operations as `extern "C"`. Those functions are defined in this library and call the C++ classes. C callers and C++ callers link one library binary.
 
-Version 0.2.0. License: MIT. `develop` and `main` are one commit when this tree is published.
+Version 0.2.1. License: MIT. `develop` and `main` are one commit when this tree is published.
 
 ## Using it from CMake
 

@@ -28,8 +28,11 @@ iya-sts's listener CA trust chain where idpCa names it
 (demo/generated/idp-ca.pem). THEN the demo image is built again, which bakes
 that chain in (only the demo/ layer changes), and THEN the demo runs from it.
 Nothing here fetches the CA for the demo, rewrites idpCa, or mounts a CA into
-the demo container: only the key pair and the IdP metadata are mounted, file by
-file. This script reads the saved chain for its own HTTPS client.
+the demo container. The key pair and the IdP metadata are mounted, file by
+file, and the receiver's ssf-client.key and ssf-client.crt once they are
+readable. The install script writes those after the application exists, and
+this script waits for them. This script reads the saved chain for its own
+HTTPS client.
 
 IYA_STS_URL, when set, uses an iya-sts that is already running and does not
 stop it. This script never removes iya-sts-live-main, iya-sts-live-probe, or a
@@ -619,6 +622,41 @@ def configure_demo(image, demo_dir, sts_origin, demo_origin, username, password,
         print(completed.stderr, file=sys.stderr, flush=True)
 
 
+def wait_until_readable(path, label, seconds=None):
+    """Poll until path is a non-empty file. SSF_CLIENT_WAIT_SECONDS overrides the bound; 0 checks once."""
+    if seconds is None:
+        seconds = float(os.environ.get("SSF_CLIENT_WAIT_SECONDS", "30"))
+    target = Path(path)
+    deadline = time.monotonic() + max(float(seconds), 0)
+    while True:
+        try:
+            if target.is_file() and target.stat().st_size > 0:
+                return
+        except OSError:
+            pass
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"{label} was not a readable file ({target})")
+        time.sleep(0.2)
+
+
+def wait_for_ssf_client_files(config):
+    """The realm writes the receiver's TLS client certificate after the application exists."""
+    raw = json.loads(Path(config).read_text(encoding="utf-8"))
+    if raw.get("signals") is False:
+        return
+    ssf = raw.get("ssf") if isinstance(raw.get("ssf"), dict) else {}
+    base = Path(config).parent
+    for member in ("clientKey", "clientCertificate"):
+        value = ssf.get(member)
+        if not isinstance(value, str) or not value:
+            continue
+        text = value[5:] if value.startswith("file:") else value
+        if "-----BEGIN" in text or text.startswith("env:"):
+            continue
+        path = Path(text) if Path(text).is_absolute() else (base / text)
+        wait_until_readable(path, f"ssf.{member}")
+
+
 def main():
     sts_port = int(os.environ.get("LIVE_STS_PORT") or 18530)
     demo_port = int(os.environ.get("LIVE_DEMO_PORT") or 18630)
@@ -657,9 +695,14 @@ def main():
         chain_count = baked.stdout.count("BEGIN CERTIFICATE")
         print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/generated/idp-ca.pem", flush=True)
         docker_rm(demo_name)
+        wait_for_ssf_client_files(config)
         mounts = []
         for name in ("sp.key", "sp.crt", "idp-metadata.xml"):
             mounts += ["-v", f"{demo_dir / 'generated' / name}:/app/demo/generated/{name}:ro"]
+        for name in ("ssf-client.key", "ssf-client.crt"):
+            path = demo_dir / "generated" / name
+            if path.is_file():
+                mounts += ["-v", f"{path}:/app/demo/generated/{name}:ro"]
         docker(
             "run", "-d", "--name", demo_name, "--network", "host",
             "--user", f"{os.getuid()}:{os.getgid()}",
