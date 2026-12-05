@@ -371,6 +371,50 @@ void start_receiver(iya::saml::ServiceProvider& sp) {
   });
 }
 
+void wait_for_ssf_client_files(const iya::saml::Json& file) {
+  static std::chrono::steady_clock::time_point deadline;
+  static bool deadline_set = false;
+  if (const iya::saml::Json* signals = file.find("signals");
+      signals && signals->type == iya::saml::Json::Type::Bool && !signals->b) {
+    return;
+  }
+  const iya::saml::Json* ssf = file.find("ssf");
+  if (!ssf || ssf->type != iya::saml::Json::Type::Object) return;
+  fs::path base = fs::path(g_config_path).parent_path();
+  const char* members[] = {"clientKey", "clientCertificate"};
+  std::string paths[2];
+  int count = 0;
+  for (const char* member : members) {
+    std::string text = ssf->str_or(member);
+    if (text.rfind("file:", 0) == 0) text = text.substr(5);
+    if (text.empty() || text.find("-----BEGIN") != std::string::npos || text.rfind("env:", 0) == 0) continue;
+    fs::path path(text);
+    if (!path.is_absolute()) path = base / path;
+    paths[count++] = path.string();
+  }
+  if (count == 0) return;
+  if (!deadline_set) {
+    double seconds = 30;
+    if (const char* env = std::getenv("SSF_CLIENT_WAIT_SECONDS")) {
+      char* end = nullptr;
+      double parsed = std::strtod(env, &end);
+      if (end != env) seconds = parsed;
+    }
+    if (seconds < 0) seconds = 0;
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(static_cast<int>(seconds * 1000));
+    deadline_set = true;
+  }
+  for (int i = 0; i < count; ++i) {
+    for (;;) {
+      std::error_code ec;
+      auto size = fs::file_size(paths[i], ec);
+      if (!ec && fs::is_regular_file(paths[i]) && size > 0) break;
+      if (std::chrono::steady_clock::now() >= deadline) return;
+      std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    }
+  }
+}
+
 iya::saml::ServiceProvider* provider() {
   std::call_once(g_sp_once, [] {
     try {
@@ -383,6 +427,7 @@ iya::saml::ServiceProvider* provider() {
         overrides["entityId"] = replaced.first;
         overrides["acsUrl"] = replaced.second;
       }
+      wait_for_ssf_client_files(file);
       g_sp = std::make_unique<iya::saml::ServiceProvider>(iya::saml::ServiceProvider::from_file(g_config_path, overrides));
       start_receiver(*g_sp);
     } catch (const std::exception& ex) {
