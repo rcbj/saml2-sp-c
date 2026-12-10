@@ -48,7 +48,7 @@ Console: **Users → New user** (tick **Service account**), then the `remote-pep
 
 ### 3. Make the PEP's key, certify it and bind the PEP
 
-Generate the key where the application runs. Only the certificate request leaves the machine. The request's CN is the PEP account name (`pep-saml-demo` in the demo), never `localhost`:
+Generate the key where the application runs. Only the certificate request leaves the machine. The request's CN is the PEP account name (`pep-saml2-sp-c-demo` in the demo), never `localhost`:
 
 ```bash
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out pep-key.pem
@@ -238,7 +238,7 @@ The Shared Signals receiver has a TLS client identity of its own: `ssf.clientCer
 
 ### The embedded PEP's credentials
 
-**The service account.** `pep-saml-demo` in the demo (`--pep-name`), with no password (`credential: none`), owned by `admin-write`, and a member of `remote-peps`. The install script creates it only when `GET /admin-api/users?user=` says it doesn't exist.
+**The service account.** `pep-saml2-sp-c-demo` in the demo (`--pep-name`), with no password (`credential: none`), owned by `admin-write`, and a member of `remote-peps`. The install script creates it only when `GET /admin-api/users?user=` says it doesn't exist.
 
 **The key.** `pep.assertionKey`, an EC P-256 private key the install script makes locally with `openssl genpkey` at `generated/pep-key.pem` (0600). It is never printed and never in the image. Only its certificate request (`CN=<name>`) leaves the machine, to `POST /admin-api/xacml/issue-pep-credential` with `application` set to the SP's entityID, which certifies the key and binds the PEP in one call.
 
@@ -287,7 +287,7 @@ Every page links the demo home, Attribute-protected and Order 42, and shows the 
 ADMIN_API_CLIENT_SECRET=... python3 scripts/configure_iya_sts.py --pep central
 ```
 
-does steps 2 to 6 through the management API (a bare `--pep` is `local`): the service account `pep-saml-demo` in `remote-peps`; the P-256 key, certified and bound to the SP's entityID; the catalogue row `subject.acr` → `urn:example:acr`; the application's **own** policy, enforced (PolicyId `urn:saml-sp-demo:samlspdemo:orders`; a policy under another PolicyId is left as it is; the realm root is never touched); `pep-policies-changed` in `ssfAllowedEvents` when the application restricts its events; and the `pep` section in `demo/saml.json`. With the test user (default `saml-demo-user`) it also gives that user `attr1=abc123`. `--dry-run` lists the calls. Run it again to switch modes: the account and the key are kept and the binding is set again.
+does steps 2 to 6 through the management API (a bare `--pep` is `local`): the service account `pep-saml2-sp-c-demo` in `remote-peps`; the P-256 key, certified and bound to the SP's entityID; the catalogue row `subject.acr` → `urn:example:acr`; the application's **own** policy, enforced (PolicyId `urn:saml-sp-demo:samlspdemo:orders`; a policy under another PolicyId is left as it is; the realm root is never touched); `pep-policies-changed` in `ssfAllowedEvents` when the application restricts its events; and the `pep` section in `demo/saml.json`. With the test user (default `saml-demo-user`) it also gives that user `attr1=abc123`. `--dry-run` lists the calls. Run it again to switch modes: the account and the key are kept and the binding is set again.
 
 ## Tests
 
