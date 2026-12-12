@@ -4,6 +4,7 @@
 #pragma once
 
 #include "iya/saml.hpp"
+#include "sigalg.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -139,8 +140,6 @@ std::string aes_gcm_decrypt(const std::string& key, const std::string& blob);
 std::string aes_cbc_decrypt(const std::string& key, const std::string& blob);
 std::string deflate_raw(const std::string& data);
 std::string inflate_raw(const std::string& data);
-bool jws_verify(EVP_PKEY* key, const std::string& alg, const std::string& data, const std::string& sig);
-OwnedKey jwk_to_key(const Json& jwk);
 
 struct HttpResult {
   int status = 0;

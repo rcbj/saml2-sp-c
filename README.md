@@ -2,7 +2,7 @@
 
 Server-side SAML 2.0 service provider with CAEP and RISC for C and C++. The protocol is implemented once, in C++17. The C header declares the same operations as `extern "C"`. Those functions are defined in this library and call the C++ classes. C callers and C++ callers link one library binary.
 
-Version 0.2.1. License: MIT. `develop` and `main` are one commit when this tree is published.
+Version 0.3.0. License: MIT. `develop` and `main` are one commit when this tree is published.
 
 ## Using it from CMake
 
@@ -101,6 +101,16 @@ The library is meant for a web application that serves many people at once on ma
 - **A pending sign-in belongs to the browser that started it.** `login` returns the AuthnRequest id; keep it with that browser (the demo seals it into a cookie on the ACS path) and pass only that browser's ids to `acs`, never a process-wide list. An unsolicited response is accepted only with `allowUnsolicited`.
 - **C getters that return `const char*`** (`iya_saml_entity_id`, `iya_saml_acs_url`, `iya_saml_request_binding`, `iya_saml_response_binding`, `iya_saml_idp_entity_id`, `iya_saml_idp_sso`, `iya_saml_ssf_client_certificate`, `iya_saml_ssf_client_key`) point into the handle's fixed configuration: they never change, are safe to read from any thread, and are valid until `iya_saml_sp_free`. `iya_saml_event_uri` returns a static string. Every other string the C API returns is the caller's: free a single string with `iya_saml_string_free`, and the structures with `iya_saml_login_free`, `iya_saml_login_request_free` and `iya_saml_decision_free`. Strings copied into a caller's buffer (`iya_saml_receiver_stream_id` and the like) are copies.
 - **Sessions are the application's.** SAML has no refresh; a session lives until the assertion's `SessionNotOnOrAfter` or the application's own limit. An application that keeps sessions in a store shared by several threads or processes removes a session and untracks it together, and a sign-out, an ended session from the receiver, and a new sign-in for the same browser must not resurrect one another's rows: replace an entry only if it is still present, under one lock or one transaction per session.
+
+## Signature algorithms
+
+Every signature an iya-sts identity provider can put on what this library receives is verified, by `src/sigalg.cpp` on OpenSSL. JWS (Security Event Tokens on the signal stream): `RS256` `RS384` `RS512` `PS256` `PS384` `PS512` `ES256` `ES384` `ES512` `ES256K` `EdDSA` (Ed25519 or Ed448: the key's `crv` decides, and it must be the curve the signature was made on) `Ed25519` `ML-DSA-44` `ML-DSA-65` `ML-DSA-87` `SLH-DSA-SHA2-128s` `SLH-DSA-SHAKE-128s`, and the composite ML-DSA algorithms `ML-DSA-44-ES256` `ML-DSA-65-ES256` `ML-DSA-65-ES384` `ML-DSA-87-ES384` `ML-DSA-44-Ed25519` `ML-DSA-65-Ed25519` `ML-DSA-87-Ed448` (draft-ietf-jose-pq-composite-sigs; the -07 and -03 encodings of the ECDSA half are both accepted, and both halves must verify). ML-DSA and SLH-DSA keys are `AKP` JWKs (RFC 9964) whose `alg` must name the token's algorithm. RSA keys under 2048 bits are refused. The verifier picks the key by `kid`, `kty`, curve and `alg`; a token's `alg` outside this list is refused with the list in the message.
+
+XML Signature on SAML assertions and responses (Response, Assertion, ArtifactResponse): `rsa-sha256` `rsa-sha384` `rsa-sha512` and `ecdsa-sha256` `ecdsa-sha384` (`http://www.w3.org/2001/04/xmldsig-more#…`, RFC 9231; the ECDSA SignatureValue is raw `r || s`, DER is read too; EC keys under P-256 are refused), and `ml-dsa-44` `ml-dsa-65` `ml-dsa-87` `slh-dsa-sha2-128s` (`http://www.w3.org/2026/08/xmldsig-more#…`, from draft-eastlake-rfc9231bis-xmlsec-uris-11, pure with an empty context, over the canonical SignedInfo). The key is the configured identity provider certificate's (from metadata or the configuration), which may be an RSA, EC, ML-DSA or SLH-DSA certificate; a KeyInfo certificate is never trusted by itself. DigestMethod is read from the document (SHA-256, SHA-384, SHA-512). A Reference whose Transforms list no canonicalization (iya-sts's ECDSA signatures list only enveloped-signature) is canonicalized with inclusive Canonical XML 1.0, as XMLDSig section 4.4.3.2 says, with the namespaces in scope at the signed element. SHA-1 is refused.
+
+**OpenSSL 3.5 or later is required** (ML-DSA, SLH-DSA and the FIPS 204 context string). CMake asks for it (`find_package(OpenSSL 3.5)`), the Conan recipe requires `openssl/[>=3.5 <4]`, the code does not compile against older headers, and a process that loads an older `libcrypto` at run time refuses a post-quantum signature with "needs OpenSSL 3.5 or later; this process runs …" instead of a verdict. The Docker images are Debian trixie (OpenSSL 3.5).
+
+`tests/sig_vectors.cpp` runs the interop vectors in `tests/vectors` (made by iya-sts's signer) through `iya_saml_verify_jws` and `iya_saml_signature_verifies`, the check a Response or Assertion gets: every valid one verifies, every altered one is refused with the `signature` error, and every algorithm on the list must have a vector that verifies.
 
 ## Tests
 
