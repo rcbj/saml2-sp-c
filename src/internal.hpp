@@ -134,7 +134,6 @@ std::string b64url_decode(const std::string& in, const std::string& what);
 std::string sha256_raw(const std::string& data);
 std::string sha1_raw(const std::string& data);
 std::string rsa_sign_pkcs1(EVP_PKEY* key, const std::string& data, const EVP_MD* md);
-bool rsa_verify_pkcs1(EVP_PKEY* key, const std::string& data, const std::string& sig, const EVP_MD* md);
 std::string rsa_oaep_decrypt(EVP_PKEY* key, const std::string& blob, const EVP_MD* md);
 std::string aes_gcm_decrypt(const std::string& key, const std::string& blob);
 std::string aes_cbc_decrypt(const std::string& key, const std::string& blob);

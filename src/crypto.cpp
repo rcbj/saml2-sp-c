@@ -298,16 +298,6 @@ std::string rsa_sign_pkcs1(EVP_PKEY* key, const std::string& data, const EVP_MD*
   return out;
 }
 
-bool rsa_verify_pkcs1(EVP_PKEY* key, const std::string& data, const std::string& sig, const EVP_MD* md) {
-  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-  if (!ctx) return false;
-  int ok = EVP_DigestVerifyInit(ctx, nullptr, md, nullptr, key);
-  if (ok == 1) ok = EVP_DigestVerifyUpdate(ctx, data.data(), data.size());
-  if (ok == 1) ok = EVP_DigestVerifyFinal(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size());
-  EVP_MD_CTX_free(ctx);
-  return ok == 1;
-}
-
 std::string rsa_oaep_decrypt(EVP_PKEY* key, const std::string& blob, const EVP_MD* md) {
   EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(key, nullptr);
   if (!ctx) throw Failure("decryption", "the content key could not be unwrapped with this service provider's key");
