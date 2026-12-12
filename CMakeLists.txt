@@ -219,6 +219,21 @@ foreach(name ${SIG_VECTOR_CASES})
   add_test(NAME ${name} COMMAND sig_vectors ${name})
 endforeach()
 set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
+# The HTTP-Redirect binding's query signature: the XML method set, each method
+# bound to its own key type, RSA of 2048 bits or more (tests/redirect_sigalg.cpp).
+add_executable(redirect_sigalg_tests tests/redirect_sigalg.cpp)
+target_include_directories(redirect_sigalg_tests PRIVATE src)
+target_link_libraries(redirect_sigalg_tests PRIVATE iya_saml OpenSSL::Crypto ZLIB::ZLIB)
+set(REDIRECT_SIGALG_CASES
+  TestRedirectVerifiesEveryXmlSignatureMethod
+  TestRedirectRefusesAnRsaKeyUnder2048Bits
+  TestRedirectRsaLabelNeverVerifiesWithAnEcKey
+  TestRedirectRefusesAMethodWithAnotherKeyType
+  TestRedirectRefusesSha1AndUnknownMethods)
+foreach(name ${REDIRECT_SIGALG_CASES})
+  add_test(NAME ${name} COMMAND redirect_sigalg_tests ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+endforeach()
 # The C API's PEP calls in either build: with the PEP, without a section; without
 # it, a pep section refused at load and every decision Unavailable.
 add_executable(pep_build_test tests/pep_build_test.c)

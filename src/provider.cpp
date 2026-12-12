@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "internal.hpp"
+#include "sigalg.hpp"
 
 #include <openssl/rand.h>
 
@@ -161,13 +162,6 @@ std::string raw_query_of(const std::string& raw_url) {
   return query;
 }
 
-const EVP_MD* sig_md(const std::string& alg) {
-  if (alg == kRsaSha256) return EVP_sha256();
-  if (alg == kRsaSha384) return EVP_sha384();
-  if (alg == kRsaSha512) return EVP_sha512();
-  return nullptr;
-}
-
 std::string binding_uri(const std::string& response) {
   if (response == "redirect") return kBindingRedirect;
   if (response == "artifact") return kBindingArtifact;
@@ -235,8 +229,14 @@ RedirectMessage read_redirect(const std::string& raw_query, const std::string& p
   if (raw.count("RelayState")) message.relay_state = uri_unescape(raw["RelayState"]);
   if (!raw.count("Signature")) return message;
   std::string sig_alg = uri_unescape(raw["SigAlg"]);
-  const EVP_MD* md = sig_md(sig_alg);
-  if (!md) throw Failure("signature", "the query is signed with " + (sig_alg.empty() ? "(no SigAlg)" : sig_alg) + ", which is refused");
+  // The same SignatureMethod set as XML signatures, through the same dispatch
+  // (sigalg::verify_xml), so the two bindings cannot drift: each method runs only
+  // with a key of its own type (rsa-sha* RSA of 2048 bits or more, ecdsa-sha* EC
+  // of 256 bits or more, ML-DSA / SLH-DSA the exact parameter set).
+  if (!sigalg::xml_method_supported(sig_alg)) {
+    throw Failure("signature", "the query is signed with " + (sig_alg.empty() ? "(no SigAlg)" : sig_alg) +
+                                   ", which is refused (accepted: " + sigalg::xml_signature_method_list() + "; SHA-1 is not)");
+  }
   std::vector<std::string> parts{param + "=" + raw[param]};
   if (raw.count("RelayState")) parts.push_back("RelayState=" + raw["RelayState"]);
   parts.push_back("SigAlg=" + raw["SigAlg"]);
@@ -256,7 +256,14 @@ RedirectMessage read_redirect(const std::string& raw_query, const std::string& p
   for (X509* cert : certs) {
     OwnedKey pub(X509_get_pubkey(cert));
     if (!pub.key) continue;
-    if (rsa_verify_pkcs1(pub.key, data, sig_bytes, md)) {
+    bool verified = false;
+    try {
+      verified = sigalg::verify_xml(pub.key, sig_alg, data, reinterpret_cast<const unsigned char*>(sig_bytes.data()),
+                                    sig_bytes.size());
+    } catch (const sigalg::Unavailable& unavailable) {
+      throw Failure("signature", std::string("the query string signature cannot be verified: ") + unavailable.what());
+    }
+    if (verified) {
       message.signed_ok = true;
       return message;
     }
