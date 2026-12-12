@@ -1,6 +1,6 @@
 # `docker build --target test` runs the suite in this image.
 # The demo image below does not run it.
-FROM debian:bookworm-slim AS build
+FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
@@ -46,7 +46,7 @@ RUN cmake -S . -B build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_SAML_PEP=OFF \
  && cmake --build /tmp/consumer-nopep >/dev/null \
  && /tmp/consumer-nopep/consumer
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 # python3 and openssl run scripts/configure_iya_sts.py inside this image, where
 # the saml2-sp command makes the keys and the metadata.
 RUN apt-get update && apt-get install -y --no-install-recommends \

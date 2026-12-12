@@ -141,13 +141,6 @@ std::string compact_text(xmlNodePtr el) {
   return out;
 }
 
-const EVP_MD* hash_for_sig(const std::string& alg) {
-  if (alg == kRsaSha256) return EVP_sha256();
-  if (alg == kRsaSha384) return EVP_sha384();
-  if (alg == kRsaSha512) return EVP_sha512();
-  return nullptr;
-}
-
 const EVP_MD* hash_for_digest(const std::string& alg) {
   if (alg == kDigest256) return EVP_sha256();
   if (alg == kDigest384) return EVP_sha384();
@@ -229,6 +222,17 @@ xmlNodePtr remove_enveloped(xmlNodePtr node, xmlNodePtr signature) {
   xmlDocPtr doc = xmlNewDoc(BAD_CAST "1.0");
   xmlNodePtr copy = xmlDocCopyNode(node, doc, 1);
   xmlDocSetRootElement(doc, copy);
+  // The copy keeps the namespaces in scope at the element (the nearest declaration
+  // of a prefix wins), so an inclusive canonicalization after this transform
+  // renders what it would render in the original document.
+  std::set<std::string> seen;
+  for (xmlNsPtr ns = copy->nsDef; ns; ns = ns->next) seen.insert(prefix_key(ns));
+  for (xmlNodePtr parent = node->parent; parent && parent->type == XML_ELEMENT_NODE; parent = parent->parent) {
+    for (xmlNsPtr ns = parent->nsDef; ns; ns = ns->next) {
+      if (!seen.insert(prefix_key(ns)).second) continue;
+      xmlNewNs(copy, ns->href, ns->prefix);
+    }
+  }
   std::string original;
   auto values = child_elements(signature, kNsDsig, "SignatureValue");
   if (!values.empty()) original = compact_text(values[0]);
@@ -489,8 +493,10 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
     throw Failure("signature", what + "'s signature uses the canonicalization " + (c14n_alg.empty() ? "(none)" : c14n_alg) + ", which is refused");
   }
   std::string sig_alg = algorithm_of(signed_info, "SignatureMethod");
-  const EVP_MD* sig_md = hash_for_sig(sig_alg);
-  if (!sig_md) throw Failure("signature", what + "'s signature uses " + (sig_alg.empty() ? "(none)" : sig_alg) + ", which is refused (SHA-1 and non-RSA algorithms are not accepted)");
+  if (!sigalg::xml_method_supported(sig_alg)) {
+    throw Failure("signature", what + "'s signature uses " + (sig_alg.empty() ? "(none)" : sig_alg) +
+                                   ", which is refused (accepted: " + sigalg::xml_signature_method_list() + "; SHA-1 is not)");
+  }
   auto refs = child_elements(signed_info, kNsDsig, "Reference");
   if (refs.size() != 1) throw Failure("signature", what + "'s signature has " + std::to_string(refs.size()) + " references; exactly one is accepted");
   xmlNodePtr ref = refs[0];
@@ -546,14 +552,18 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
   } catch (...) {
     throw Failure("signature", what + "'s signature does not verify against the identity provider's certificate: the signature value is not base64");
   }
-  std::string hashed = digest_raw(sig_md, signed_bytes);
   bool verified = false;
   for (X509* cert : certs) {
     OwnedKey pub(X509_get_pubkey(cert));
-    if (!pub.key || EVP_PKEY_get_id(pub.key) != EVP_PKEY_RSA) continue;
-    if (rsa_verify_pkcs1(pub.key, signed_bytes, sig_bytes, sig_md)) {
-      verified = true;
-      break;
+    if (!pub.key) continue;
+    try {
+      if (sigalg::verify_xml(pub.key, sig_alg, signed_bytes, reinterpret_cast<const unsigned char*>(sig_bytes.data()),
+                             sig_bytes.size())) {
+        verified = true;
+        break;
+      }
+    } catch (const sigalg::Unavailable& unavailable) {
+      throw Failure("signature", what + "'s signature cannot be verified: " + unavailable.what());
     }
   }
   if (!verified) throw Failure("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");

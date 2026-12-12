@@ -28,7 +28,8 @@ option(IYA_SAML_PEP "Build the embedded iya-sts PEP (iya-pep-c)" ON)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
-find_package(OpenSSL REQUIRED)
+# 3.5: ML-DSA, SLH-DSA and the message signature API (src/sigalg.cpp).
+find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -39,7 +40,7 @@ if(IYA_SAML_PEP)
   include(FetchContent)
   FetchContent_Declare(iya_pep
     GIT_REPOSITORY https://github.com/rcbj/iya-pep-c.git
-    GIT_TAG 1d6a8a2875267c1f3df0e2bca970963ca261f9c6)
+    GIT_TAG 31cf567c38acb220a7768c2dda0df8b81fb196f7)
   set(IYA_PEP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(iya_pep)
   set(IYA_SAML_PEP_TARGET iya::pep)
@@ -55,6 +56,7 @@ add_library(iya_saml
   src/json.cpp
   src/crypto.cpp
   src/xml.cpp
+  src/sigalg.cpp
   src/http.cpp
   src/protocol.cpp
   src/provider.cpp
@@ -196,6 +198,26 @@ foreach(name ${CONCURRENCY_CASES})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)
+# The signature interop vectors (tests/vectors, made by iya-sts's signer) through
+# iya_saml_verify_jws and iya_saml_signature_verifies.
+add_executable(sig_vectors tests/sig_vectors.cpp)
+target_include_directories(sig_vectors PRIVATE src tests)
+target_compile_definitions(sig_vectors PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors")
+target_link_libraries(sig_vectors PRIVATE iya_saml OpenSSL::Crypto)
+set(SIG_VECTOR_CASES
+  TestEveryValidJwsVectorVerifies
+  TestEveryInvalidJwsVectorIsRefused
+  TestHmacVectorsAreRefusedAsSecurityEventTokens
+  TestTheAlgorithmNamedEd25519Verifies
+  TestEveryListedAlgorithmHasAPassingVector
+  TestEdDSACurveComesFromTheKey
+  TestAnAkpKeyMustNameItsAlgorithm
+  TestEveryValidXmlVectorVerifies
+  TestEveryInvalidXmlVectorIsRefused
+  TestXmlEcdsaAcceptsDerAsWellAsRaw)
+foreach(name ${SIG_VECTOR_CASES})
+  add_test(NAME ${name} COMMAND sig_vectors ${name})
+endforeach()
 set_tests_properties(TestCppApiLinksTheSameLibrary PROPERTIES TIMEOUT 60)
 # The C API's PEP calls in either build: with the PEP, without a section; without
 # it, a pep section refused at load and every decision Unavailable.
