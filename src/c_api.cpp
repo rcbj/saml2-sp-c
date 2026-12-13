@@ -352,11 +352,30 @@ int iya_saml_create_key_pair(const char* common_name, int days, int bits, char**
   }
 }
 
-int iya_saml_sign_xml(const char* xml, const char* element_id, const char* key_pem, const char* cert_pem, char** out, iya_saml_error* err) {
+int iya_saml_create_typed_key_pair(const char* type, const char* common_name, const char* entity_id, int days, const char* issuer_key_pem,
+                                   const char* issuer_cert_pem, char** key_pem, char** cert_pem, iya_saml_error* err) {
   try {
-    iya::saml::OwnedKey key = iya::saml::load_private_key(or_empty(key_pem));
-    iya::saml::OwnedCert cert = iya::saml::load_certificate(or_empty(cert_pem));
-    std::string signed_xml = iya::saml::sign_enveloped(or_empty(xml), or_empty(element_id), key.key, cert.cert);
+    iya::saml::KeyPair pair = iya::saml::create_typed_key_pair(or_empty(type), or_empty(common_name), or_empty(entity_id), days,
+                                                               or_empty(issuer_key_pem), or_empty(issuer_cert_pem));
+    if (key_pem) *key_pem = dup_str(pair.private_key_pem);
+    if (cert_pem) *cert_pem = dup_str(pair.certificate_pem);
+    return 0;
+  } catch (const iya::saml::Failure& failure) {
+    fill_error(err, failure);
+    return -1;
+  } catch (const std::exception& ex) {
+    return fail_unknown(err, ex);
+  }
+}
+
+int iya_saml_sign_xml(const char* xml, const char* element_id, const char* key_pem, const char* cert_pem, char** out, iya_saml_error* err) {
+  return iya_saml_sign_xml_with(xml, element_id, key_pem, cert_pem, nullptr, out, err);
+}
+
+int iya_saml_sign_xml_with(const char* xml, const char* element_id, const char* key_pem, const char* cert_pem, const char* method,
+                           char** out, iya_saml_error* err) {
+  try {
+    std::string signed_xml = iya::saml::sign_xml(or_empty(xml), or_empty(element_id), or_empty(key_pem), or_empty(cert_pem), or_empty(method));
     if (out) *out = dup_str(signed_xml);
     return 0;
   } catch (const iya::saml::Failure& failure) {

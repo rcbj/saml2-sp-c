@@ -21,10 +21,15 @@ namespace {
 
 const char* kUsage =
     "Usage:\n"
-    "  saml2-sp generate-keys --config <saml.json> [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
-    "  saml2-sp generate-keys --key <file> --cert <file> [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
-    "      A new RSA key and a self-signed certificate, written where the configuration's privateKey and\n"
-    "      certificate point (or to --key and --cert). Refuses to replace existing files without --force.\n"
+    "  saml2-sp generate-keys --config <saml.json> [--type <t>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
+    "  saml2-sp generate-keys --key <file> --cert <file> [--type <t>] [--cn <name>] [--days <n>] [--bits <n>] [--force]\n"
+    "  saml2-sp generate-keys --type ml-kem-768 --key <file> --cert <file> --issuer-key <sp.key> --issuer-cert <sp.crt>\n"
+    "      A new key and certificate, written where the configuration's privateKey and certificate point\n"
+    "      (or to --key and --cert). Refuses to replace existing files without --force. --type is rsa (the\n"
+    "      default; --bits 2048, 3072 or 4096), ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87,\n"
+    "      slh-dsa-sha2-128s or slh-dsa-shake-128s (self-signed signing keys), or ml-kem-512, ml-kem-768 or\n"
+    "      ml-kem-1024: an encryption key (encryptionKey / encryptionCertificate) whose certificate the SP's\n"
+    "      signing key issues, since an ML-KEM key cannot sign.\n"
     "      The subject is CN=<--cn, or \"saml2-sp service provider\">, O=saml2-sp, with a URI subjectAltName of\n"
     "      the configuration's entityId. It is never the entityId's host.\n"
     "\n"
@@ -142,8 +147,15 @@ int generate_keys(const Args& args) {
       throw std::runtime_error("--bits must be 2048, 3072 or 4096");
     }
   }
+  std::string type = args.values.count("type") && !args.values.at("type").empty() ? args.values.at("type") : "rsa";
+  std::string issuer_key;
+  std::string issuer_cert;
+  if (args.values.count("issuer-key")) issuer_key = read_file(args.values.at("issuer-key"));
+  if (args.values.count("issuer-cert")) issuer_cert = read_file(args.values.at("issuer-cert"));
   // Never the entityID's host: CN=localhost tells nobody which certificate this is.
-  iya::saml::KeyPair pair = iya::saml::create_service_provider_key_pair(cn, entity, days, bits);
+  iya::saml::KeyPair pair = type == "rsa" && issuer_key.empty()
+                                ? iya::saml::create_service_provider_key_pair(cn, entity, days, bits)
+                                : iya::saml::create_typed_key_pair(type, cn, entity, days, issuer_key, issuer_cert);
   write_mode(key, pair.private_key_pem, 0600);
   write_mode(cert, pair.certificate_pem, 0644);
   std::printf("Wrote the private key  %s (mode 600)\n", key.c_str());

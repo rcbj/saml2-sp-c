@@ -55,6 +55,8 @@ add_library(iya_saml
   src/failure.cpp
   src/json.cpp
   src/crypto.cpp
+  src/signer.cpp
+  src/xmlenc.cpp
   src/xml.cpp
   src/sigalg.cpp
   src/http.cpp
@@ -233,6 +235,28 @@ set(REDIRECT_SIGALG_CASES
 foreach(name ${REDIRECT_SIGALG_CASES})
   add_test(NAME ${name} COMMAND redirect_sigalg_tests ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+endforeach()
+# What the SP signs for iya-sts (every XML SignatureMethod, Redirect, POST and
+# ArtifactResolve) and decrypts from it (tests/vectors/outbound/xmlenc, made by
+# iya-sts's encryption code): tests/outbound.cpp.
+add_executable(saml_outbound_tests tests/outbound.cpp)
+target_include_directories(saml_outbound_tests PRIVATE src)
+target_compile_definitions(saml_outbound_tests PRIVATE OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(saml_outbound_tests PRIVATE iya_saml OpenSSL::Crypto ZLIB::ZLIB)
+set(OUTBOUND_CASES
+  TestEveryXmlencVectorDecrypts
+  TestEveryXmlencVectorFailsWithTheOneError
+  TestCbcNeedsTheOptInAndUsesXmlEncPadding
+  TestEveryDecryptedAlgorithmHasAPassingCase
+  TestEveryMethodSignsAndVerifies
+  TestSignXmlLabelsTheKeysOwnMethod
+  TestConfigurationKeyRules
+  TestMetadataAdvertisesWhatIsAccepted
+  TestKeyGenerationMakesEveryType
+  TestAnMlKemEncryptionKeyIsTheDecryptionKey)
+foreach(name ${OUTBOUND_CASES})
+  add_test(NAME ${name} COMMAND saml_outbound_tests ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endforeach()
 # The C API's PEP calls in either build: with the PEP, without a section; without
 # it, a pep section refused at load and every decision Unavailable.
