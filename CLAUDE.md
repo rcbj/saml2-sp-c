@@ -18,7 +18,7 @@ A `pep` section embeds the iya-sts remote PEP (`src/pep.cpp`, FetchContent of `i
 
 Request bindings are `redirect` and `post`. Response bindings are `post`, `redirect`, and `artifact`. Artifact resolution is a signed SOAP `ArtifactResolve`. The SP signs HTTP-Redirect queries with RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Exclusive canonicalization is `http://www.w3.org/2001/10/xml-exc-c14n#`. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. `wantAssertionsSigned` defaults to refusing an unsigned assertion. `saml2-sp generate-keys` writes a self-signed RSA certificate. `saml2-sp metadata` writes service-provider metadata.
 
-OpenSSL 3.5 or later signs, verifies, and decrypts (RSA-SHA256 signing; AES-GCM, AES-CBC, RSA-OAEP, TLS). What it verifies is in README.md, Signature algorithms. libxml2 parses XML and canonicalizes it. The JSON parser and the HTTP/1.1 client are in this repository.
+OpenSSL 3.5 or later signs, verifies, and decrypts, and does TLS. What it verifies and signs is in README.md, Signature algorithms; what it decrypts is in README.md, Encryption algorithms. libxml2 parses XML and canonicalizes it. The JSON parser and the HTTP/1.1 client are in this repository.
 
 ## Tests
 
@@ -67,6 +67,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
 ## Signature algorithms
 
 The algorithm list lives in one place: README.md, section "Signature algorithms" (the docs site's home page), which names every JWS algorithm and XML SignatureMethod URI `src/sigalg.cpp` verifies and states that the HTTP-Redirect binding's `SigAlg` set is the XML set: `read_redirect` in `src/provider.cpp` calls `sigalg::xml_method_supported` and `sigalg::verify_xml`, so each method is bound to its own key type and RSA is 2048 bits or more (`tests/redirect_sigalg.cpp`); keep it equal to `jws_algorithms()` and `xml_signature_methods()`. `tests/sig_vectors.cpp` (`TestEveryListedAlgorithmHasAPassingVector`) runs the iya-sts interop data in `tests/vectors` (data only, never iya-sts code; wire formats in sig-interop-vectors/SPEC.md) through the public verification path and fails when a listed algorithm has no vector that verifies, so never list one without a vector. OpenSSL 3.5 is the minimum (ML-DSA, SLH-DSA): CMake, Conan and the trixie images ask for it. A Reference with no canonicalization Transform is inclusive C14N 1.0; that is why iya-sts's ECDSA assertions fail inside a Response (rcbj/iya-sts#2692). Do not "fix" it by assuming exclusive.
+
+README.md also has "### Signed by the library" (the `rsa-sha256` Redirect query and enveloped signatures from `redirect_query` in `src/provider.cpp` and `sign_enveloped` in `src/xml.cpp`, the generated certificate from `make_key_pair` in `src/crypto.cpp`) and "## Encryption algorithms" (`decrypt_element`, `unwrap_key`, `cipher_of` and `write_sp_metadata` in `src/protocol.cpp`; `rsa_oaep_decrypt`, `aes_gcm_decrypt`, `aes_cbc_decrypt` in `src/crypto.cpp`; covered by `tests/saml_tests.c`). Change those sections whenever any of those functions change; they are read from the code, not from older docs.
 
 ## Notes another agent kept about this repository
 
