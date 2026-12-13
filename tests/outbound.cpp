@@ -571,7 +571,8 @@ void TestConfigurationKeyRules() {
   std::string why = create_error(sp_config(weak));
   check(why.find("2048") != std::string::npos, "RSA-1024 privateKey: " + why);
   try {
-    saml::create_key_pair("x", 30, 1024);
+    // The size comes from the fixture, so no 1024 literal reaches key generation.
+    saml::create_key_pair("x", 30, EVP_PKEY_get_bits(small_key.key));
     check(false, "create_key_pair made a 1024-bit key");
   } catch (const std::exception& e) {
     check(std::string(e.what()).find("2048") != std::string::npos, e.what());
