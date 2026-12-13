@@ -170,7 +170,8 @@ std::string binding_uri(const std::string& response) {
 
 }  // namespace
 
-std::string redirect_query(const std::string& param, const std::string& xml, const std::optional<std::string>& relay, EVP_PKEY* key) {
+std::string redirect_query(const std::string& param, const std::string& xml, const std::optional<std::string>& relay, const sigalg::Signer& signer,
+                           const std::string& method) {
   std::string deflated;
   try {
     deflated = deflate_raw(xml);
@@ -181,10 +182,15 @@ std::string redirect_query(const std::string& param, const std::string& xml, con
   std::string encoded = b64_encode(deflated);
   std::vector<std::string> parts{param + "=" + uri_escape(encoded)};
   if (relay) parts.push_back("RelayState=" + uri_escape(*relay));
-  parts.push_back(std::string("SigAlg=") + uri_escape(kRsaSha256));
+  parts.push_back(std::string("SigAlg=") + uri_escape(method));
   std::string signed_text = join_strings(parts, "&");
-  std::string sig = rsa_sign_pkcs1(key, signed_text, EVP_sha256());
-  return signed_text + "&Signature=" + uri_escape(b64_encode(sig));
+  std::vector<unsigned char> sig;
+  try {
+    sig = signer.sign_xml(method, signed_text.data(), signed_text.size());
+  } catch (const std::exception& e) {
+    throw Failure("signature", e.what());
+  }
+  return signed_text + "&Signature=" + uri_escape(b64_encode(sig.data(), sig.size()));
 }
 
 RedirectMessage read_redirect(const std::string& raw_query, const std::string& param, const std::vector<X509*>& certs) {
@@ -376,7 +382,7 @@ SamlLogin validate_response(const Received& received, ResolvedConfig& cfg, const
   bool was_encrypted = false;
   if (encrypted.size() == 1) {
     was_encrypted = true;
-    std::string assertion_xml = decrypt_element(encrypted[0], cfg.private_key.key);
+    std::string assertion_xml = decrypt_element(encrypted[0], cfg.decryption_key.key, cfg.allow_cbc);
     keep.push_back(parse_xml(assertion_xml, "the decrypted assertion"));
     assert_unique_ids(keep.back().root());
     assertion = keep.back().root();
@@ -403,7 +409,7 @@ SamlLogin validate_response(const Received& received, ResolvedConfig& cfg, const
   xmlNodePtr name_id = one_child(subject, kNsSaml, "NameID");
   xmlNodePtr encrypted_id = one_child(subject, kNsSaml, "EncryptedID");
   if (!name_id && encrypted_id) {
-    std::string xml = decrypt_element(encrypted_id, cfg.private_key.key);
+    std::string xml = decrypt_element(encrypted_id, cfg.decryption_key.key, cfg.allow_cbc);
     keep.push_back(parse_xml(xml, "the decrypted NameID"));
     name_id = keep.back().root();
     if (!same_element(name_id, kNsSaml, "NameID")) throw Failure("validation", "the EncryptedID does not hold a NameID");
@@ -471,7 +477,7 @@ SamlLogin validate_response(const Received& received, ResolvedConfig& cfg, const
   for (xmlNodePtr statement : child_elements(assertion, kNsSaml, "AttributeStatement")) {
     std::vector<xmlNodePtr> attrs = child_elements(statement, kNsSaml, "Attribute");
     for (xmlNodePtr enc : child_elements(statement, kNsSaml, "EncryptedAttribute")) {
-      std::string xml = decrypt_element(enc, cfg.private_key.key);
+      std::string xml = decrypt_element(enc, cfg.decryption_key.key, cfg.allow_cbc);
       keep.push_back(parse_xml(xml, "the decrypted attribute"));
       if (!same_element(keep.back().root(), kNsSaml, "Attribute")) throw Failure("validation", "an EncryptedAttribute does not hold an Attribute");
       attrs.push_back(keep.back().root());
@@ -538,7 +544,7 @@ ArtifactResult resolve_artifact_doc(const std::string& artifact, const ResolvedC
   std::string unsigned_xml = "<samlp:ArtifactResolve xmlns:samlp=\"" + std::string(kNsSamlp) + "\" xmlns:saml=\"" + kNsSaml + "\" ID=\"" + element_id + "\" Version=\"2.0\" IssueInstant=\"" + iso_now() +
                              "\" Destination=\"" + escape_xml(location) + "\"><saml:Issuer>" + escape_xml(cfg.entity_id) + "</saml:Issuer><samlp:Artifact>" + escape_xml(artifact) +
                              "</samlp:Artifact></samlp:ArtifactResolve>";
-  std::string signed_xml = sign_enveloped(unsigned_xml, element_id, cfg.private_key.key, cfg.certificate.cert);
+  std::string signed_xml = sign_enveloped(unsigned_xml, element_id, *cfg.signer, cfg.signature_method, cfg.certificate.cert);
   std::string envelope = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><soap:Envelope xmlns:soap=\"" + std::string(kNsSoap) + "\"><soap:Body>" + signed_xml + "</soap:Body></soap:Envelope>";
   TlsOpt tls_store;
   const TlsOpt* tls = nullptr;
@@ -685,13 +691,13 @@ LoginRequest ServiceProvider::login(const LoginOptions& options) {
   request.binding = binding;
   request.response_binding = response;
   if (binding == "redirect") {
-    std::string query = redirect_query("SAMLRequest", xml, options.relay_state, impl->core.config.private_key.key);
+    std::string query = redirect_query("SAMLRequest", xml, options.relay_state, *impl->core.config.signer, impl->core.config.signature_method);
     std::string join = destination.find('?') == std::string::npos ? "?" : "&";
     request.url = destination + join + query;
     request.xml = xml;
     return request;
   }
-  std::string signed_xml = sign_enveloped(xml, element_id, impl->core.config.private_key.key, impl->core.config.certificate.cert);
+  std::string signed_xml = sign_enveloped(xml, element_id, *impl->core.config.signer, impl->core.config.signature_method, impl->core.config.certificate.cert);
   request.fields["SAMLRequest"] = b64_encode(signed_xml);
   std::vector<std::pair<std::string, std::string>> ordered{{"SAMLRequest", request.fields["SAMLRequest"]}};
   if (options.relay_state) {
@@ -750,7 +756,7 @@ SamlLogin ServiceProvider::acs(const std::string& method, const std::string& raw
   throw Failure("binding", "the request carries no SAMLResponse or SAMLart");
 }
 
-std::string ServiceProvider::metadata() const { return write_sp_metadata(impl->core.config.entity_id, impl->core.config.acs_url, impl->core.config.certificate.cert, impl->core.config.want_assertions_signed, impl->core.config.name_id_format); }
+std::string ServiceProvider::metadata() const { return write_sp_metadata(impl->core.config); }
 const std::string& ServiceProvider::entity_id() const { return impl->core.config.entity_id; }
 const std::string& ServiceProvider::acs_url() const { return impl->core.config.acs_url; }
 const std::string& ServiceProvider::request_binding() const { return impl->core.config.request_binding; }
@@ -802,6 +808,33 @@ iya::pep::Decision ServiceProvider::decide_session(const SessionIndex& sessions,
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits) { return make_key_pair(common_name, days, bits); }
 
+std::string sign_xml(const std::string& xml, const std::string& element_id, const std::string& key_pem, const std::string& cert_pem,
+                     const std::string& method) {
+  OwnedCert cert = load_certificate(cert_pem);
+  std::unique_ptr<sigalg::Signer> signer;
+  try {
+    signer = std::make_unique<sigalg::Signer>(sigalg::Signer::FromPem(key_pem));
+  } catch (const sigalg::KeyError& e) {
+    throw Failure("signature", std::string("the key cannot sign: ") + e.what());
+  }
+  if (!same_public_key(signer->pkey(), cert.cert)) throw Failure("signature", "the certificate is not for the key");
+  std::string chosen;
+  if (method.empty()) {
+    try {
+      chosen = signer->default_xml_method();
+    } catch (const sigalg::KeyError& e) {
+      throw Failure("signature", e.what());
+    }
+  } else {
+    for (const auto& uri : signer->xml_methods())
+      if (uri == method || uri.substr(uri.find('#') + 1) == method) chosen = uri;
+    if (chosen.empty()) throw Failure("signature", "the key cannot sign " + method);
+  }
+  return sign_enveloped(xml, element_id, *signer, chosen, cert.cert);
+}
+
+const std::vector<std::string>& xml_signing_methods() { return sigalg::xml_signing_methods(); }
+
 namespace {
 
 std::string sp_common_name(const std::string& common_name) {
@@ -832,6 +865,17 @@ std::string service_provider_subject(const std::string& common_name) { return "C
 KeyPair create_service_provider_key_pair(const std::string& common_name, const std::string& entity_id, int days, int bits) {
   std::string entity = trim_copy(entity_id);
   return make_key_pair(sp_common_name(common_name), days, bits, "saml2-sp", san_uri_ok(entity) ? entity : "");
+}
+
+KeyPair create_typed_key_pair(const std::string& type, const std::string& common_name, const std::string& entity_id, int days,
+                              const std::string& issuer_key_pem, const std::string& issuer_cert_pem) {
+  std::string entity = trim_copy(entity_id);
+  OwnedKey issuer_key;
+  OwnedCert issuer_cert;
+  if (!issuer_key_pem.empty()) issuer_key = load_private_key(issuer_key_pem);
+  if (!issuer_cert_pem.empty()) issuer_cert = load_certificate(issuer_cert_pem);
+  return make_typed_key_pair(type, sp_common_name(common_name), days, 3072, "saml2-sp", san_uri_ok(entity) ? entity : "", issuer_key.key,
+                             issuer_cert.cert);
 }
 
 KeyDestination key_destination(const std::string& config_path, const std::string& key, const std::string& cert, const std::string& common_name) {
@@ -877,7 +921,7 @@ std::string metadata_for_config(const std::string& path, const std::string& enti
   parsed.fields = std::move(kept);
   std::filesystem::path abs = std::filesystem::absolute(path);
   ResolvedConfig cfg = resolve_config(parsed, abs.parent_path().string());
-  return write_sp_metadata(cfg.entity_id, cfg.acs_url, cfg.certificate.cert, cfg.want_assertions_signed, cfg.name_id_format);
+  return write_sp_metadata(cfg);
 }
 
 IdpDescription describe_idp(const std::string& metadata_xml) {

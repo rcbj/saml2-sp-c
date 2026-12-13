@@ -108,8 +108,19 @@ void iya_saml_login_free(iya_saml_acs_result* login);
 
 int iya_saml_create_key_pair(const char* common_name, int days, int bits, char** key_pem, char** cert_pem,
                              iya_saml_error* err);
+/* type: "rsa" (3072 bits), "ec-p256", "ec-p384", "ec-p521", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87",
+   "slh-dsa-sha2-128s", "slh-dsa-shake-128s" (self-signed), or "ml-kem-512", "ml-kem-768", "ml-kem-1024"
+   (an encryption key; its certificate is issued by issuer_key_pem / issuer_cert_pem, the SP's signing pair).
+   entity_id, when a URI, becomes a URI subjectAltName. */
+int iya_saml_create_typed_key_pair(const char* type, const char* common_name, const char* entity_id, int days, const char* issuer_key_pem,
+                                   const char* issuer_cert_pem, char** key_pem, char** cert_pem, iya_saml_error* err);
+/* An enveloped signature with the SignatureMethod the key decides (RSA rsa-sha256, EC by its curve,
+   ML-DSA / SLH-DSA by the parameter set). */
 int iya_saml_sign_xml(const char* xml, const char* element_id, const char* key_pem, const char* cert_pem, char** out,
                       iya_saml_error* err);
+/* The same with method a SignatureMethod URI or its name after '#' ("ecdsa-sha384"); NULL or "" is the key's default. */
+int iya_saml_sign_xml_with(const char* xml, const char* element_id, const char* key_pem, const char* cert_pem, const char* method,
+                           char** out, iya_saml_error* err);
 int iya_saml_signature_verifies(const char* xml, const char* cert_pem, iya_saml_error* err);
 int iya_saml_xml_well_formed(const char* xml);
 

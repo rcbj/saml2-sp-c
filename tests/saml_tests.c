@@ -1801,6 +1801,9 @@ static int test_decrypt(void) {
   memset(&err, 0, sizeof err);
   iya_saml_sp* sp = must_sp(NULL, "", &err);
   if (!sp) return fail_err("create", &err);
+  /* AES-CBC (unauthenticated) is refused unless allowCbcEncryption is on. */
+  iya_saml_sp* cbc_sp = must_sp("\"allowCbcEncryption\":true", "", &err);
+  if (!cbc_sp) return fail_err("create with allowCbcEncryption", &err);
   const char* ciphers[] = {"aes-256-gcm", "aes-128-cbc"};
   int rc = 0;
   for (int i = 0; i < 2 && !rc; i++) {
@@ -1814,13 +1817,19 @@ static int test_decrypt(void) {
     char* xml = response_xml(opt);
     iya_saml_acs_result login;
     memset(&login, 0, sizeof login);
-    rc = accept_post(sp, xml, "_r", NULL, &login);
+    if (i == 1) {
+      char* body = post_body(xml, NULL);
+      rc = rejects(sp, "POST", "/saml/acs", body, "_r", "decryption", "allowCbcEncryption");
+      free(body);
+    }
+    if (!rc) rc = accept_post(i == 1 ? cbc_sp : sp, xml, "_r", NULL, &login);
     if (!rc && (strcmp(login.name_id, "alice-1234") != 0 || !login.encrypted)) rc = fail(ciphers[i]);
     iya_saml_login_free(&login);
     free(xml);
     free(enc);
     free(made);
   }
+  iya_saml_sp_free(cbc_sp);
   char* made = signed_assertion((AssertionOpt){.in_response_to = "_r"}, NULL);
   char* enc = encrypt_assertion(made, "aes-256-gcm", "oaep256", "");
   ResponseOpt opt = {0};

@@ -191,6 +191,19 @@ class ServiceProvider {
 };
 
 KeyPair create_key_pair(const std::string& common_name, int days, int bits);
+// The key types create_typed_key_pair makes.
+const std::vector<std::string>& key_types();
+// A key of type (key_types()) and its certificate (CN=common_name or "saml2-sp service provider",
+// O=saml2-sp, a URI subjectAltName of entity_id). Signing types are self-signed; an ML-KEM
+// certificate is issued by issuer_key_pem / issuer_cert_pem (keyUsage keyEncipherment, RFC 9935).
+KeyPair create_typed_key_pair(const std::string& type, const std::string& common_name, const std::string& entity_id, int days,
+                              const std::string& issuer_key_pem = "", const std::string& issuer_cert_pem = "");
+// An enveloped signature on the element with ID element_id. method is a SignatureMethod URI or its
+// name after '#'; empty is the key's default (sigalg Signer::default_xml_method).
+std::string sign_xml(const std::string& xml, const std::string& element_id, const std::string& key_pem, const std::string& cert_pem,
+                     const std::string& method = "");
+// The SignatureMethod URIs this library signs with, for any key.
+const std::vector<std::string>& xml_signing_methods();
 // The SP's own key pair: CN=common_name (blank is "saml2-sp service provider"),
 // O=saml2-sp, and a URI subjectAltName of the entityID when it is a URI. Never
 // a bare host name, so a certificate never reads CN=localhost.
