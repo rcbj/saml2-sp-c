@@ -2,7 +2,7 @@
 
 Server-side SAML 2.0 service provider with CAEP and RISC for C and C++. The protocol is implemented once, in C++17. The C header declares the same operations as `extern "C"`. Those functions are defined in this library and call the C++ classes. C callers and C++ callers link one library binary.
 
-Version 0.2.1. License: MIT. `develop` and `main` are one commit when this tree is published.
+Version 0.4.0. License: MIT. `develop` and `main` are one commit when this tree is published.
 
 ## Using it from CMake
 
@@ -61,9 +61,14 @@ C includes `iya_saml.h`. `iya_saml_create`, `iya_saml_login`, and `iya_saml_acs`
 
 ## Configuration
 
-`saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, `ssf`, and `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
+`saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `signatureAlgorithm`, `encryptionKey`, `encryptionCertificate`, `allowCbcEncryption`, `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, `ssf`, and `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
 
-A `pep` object turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)): the library registers it, sends heartbeats, pulls the policy and the catalogue, answers the PIP, decides locally (the default) or asks iya-sts centrally, and sends decision records. It does not reverse-proxy. The PEP is keyed on the SP's `entityId`, and `pdpUrl` defaults to the identity provider's `entityID`. `ServiceProvider::decide` and `decide_session` return a `Decision` whose `HttpStatus()` is 200 for a Permit and 403 for anything else; no policy, an unreachable PDP, a bad answer and an engine fault are `Unavailable`, never a Permit, and a Permit with an obligation the host did not list in `supportedObligations` is a Deny. Without a `pep` section every decision is `Unavailable`. With `IYA_SAML_PEP` on (the default) the library links [iya-pep-c](https://github.com/rcbj/iya-pep-c), pinned at `1d6a8a2875267c1f3df0e2bca970963ca261f9c6`; with it off, a `pep` section is refused at load (`pep is configured, and this build has no embedded PEP (build with -DIYA_SAML_PEP=ON)`). It refuses a `pep.assertionKey` whose JWK thumbprint (`iya::pep::PemThumbprint`) is that of `privateKey` or `ssf.clientKey`.
+- `privateKey` / `certificate`: the SP's signing key and its certificate (the certificate's public key must be the key's). RSA of 2048 bits or more, EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (PKCS#8 PEM). See [Signed by the library](docs/algorithms.md#signed-by-the-library).
+- `signatureAlgorithm`: the SignatureMethod, a URI or its name after `#` (`ecdsa-sha384`); it must fit `privateKey`. Omitted: the key's own (below).
+- `encryptionKey` / `encryptionCertificate` (both or neither): the key encrypted assertions are opened with, RSA (2048 bits or more), EC P-256/P-384/P-521 or ML-KEM-512/768/1024, and its certificate. Omitted: `privateKey` when it is RSA or EC; an ML-DSA or SLH-DSA SP then decrypts nothing, and `wantAssertionsEncrypted: true` is refused at load.
+- `allowCbcEncryption` (default `false`): accept AES-CBC content encryption, which has no integrity check.
+
+A `pep` object turns on the embedded iya-sts remote PEP ([docs/remote-pep.md](docs/remote-pep.md)): the library registers it, sends heartbeats, pulls the policy and the catalogue, answers the PIP, decides locally (the default) or asks iya-sts centrally, and sends decision records. It does not reverse-proxy. The PEP is keyed on the SP's `entityId`, and `pdpUrl` defaults to the identity provider's `entityID`. `ServiceProvider::decide` and `decide_session` return a `Decision` whose `HttpStatus()` is 200 for a Permit and 403 for anything else; no policy, an unreachable PDP, a bad answer and an engine fault are `Unavailable`, never a Permit, and a Permit with an obligation the host did not list in `supportedObligations` is a Deny. Without a `pep` section every decision is `Unavailable`. With `IYA_SAML_PEP` on (the default) the library links [iya-pep-c](https://github.com/rcbj/iya-pep-c), pinned at `31cf567c38acb220a7768c2dda0df8b81fb196f7`; with it off, a `pep` section is refused at load (`pep is configured, and this build has no embedded PEP (build with -DIYA_SAML_PEP=ON)`). It refuses a `pep.assertionKey` whose JWK thumbprint (`iya::pep::PemThumbprint`) is that of `privateKey` or `ssf.clientKey`.
 
 From C, `iya_saml_decide` (with the action's and the resource's properties and the context as JSON objects), `iya_saml_decide_session` and `iya_saml_pep_status` are the same operations, `iya_saml_decision` carries the Permit's `obligations_json` and `advice_json`, `iya_saml_has_pep()` says whether the PEP is built in, and `iya_saml_receiver_create` takes the receiver's TLS identity, `add_subjects` and the SP whose PEP it serves.
 
@@ -71,7 +76,7 @@ From C, `iya_saml_decide` (with the action's and the resource's properties and t
 
 `signals` omitted or `true` keeps the Shared Signals receiver available and is omitted from the resolved configuration. `false` turns it off, does not require transmitter metadata, does not start a receiver, and is stored as `signals: false`. Any other value is refused: `signals must be true or false`. SAML does not send OAuth scopes, so the flag does not change the `AuthnRequest`.
 
-`wantAssertionsSigned` defaults to refusing an unsigned assertion. Bindings are HTTP-Redirect, HTTP-POST, and HTTP-Artifact. Artifact resolution is a signed SOAP `ArtifactResolve`. Redirect query signatures use RSA-SHA256 (`http://www.w3.org/2001/04/xmldsig-more#rsa-sha256`). Exclusive canonicalization is `http://www.w3.org/2001/10/xml-exc-c14n#`. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. Content encryption is AES-GCM and AES-CBC with RSA-OAEP. A `DOCTYPE` is refused. RelayState on redirect is at most 80 bytes. Assertion identifiers are remembered so a response cannot be replayed. CAEP has eight event types and RISC has fourteen.
+`wantAssertionsSigned` defaults to refusing an unsigned assertion. Bindings are HTTP-Redirect, HTTP-POST, and HTTP-Artifact. Artifact resolution is a signed SOAP `ArtifactResolve`. What the SP signs (the key's method, or `signatureAlgorithm`) and what it verifies, on XML signatures and on Redirect queries alike, is under [Signature algorithms](docs/algorithms.md#signature-algorithms). Exclusive canonicalization is `http://www.w3.org/2001/10/xml-exc-c14n#`. Success is `urn:oasis:names:tc:SAML:2.0:status:Success`. What it decrypts is under [Encryption algorithms](docs/algorithms.md#encryption-algorithms). A `DOCTYPE` is refused. RelayState on redirect is at most 80 bytes. Assertion identifiers are remembered so a response cannot be replayed. CAEP has eight event types and RISC has fourteen.
 
 ```sh
 docker compose build
@@ -85,7 +90,7 @@ docker run --rm --user "$(id -u):$(id -g)" \
   saml2-sp metadata --config demo/saml.json
 ```
 
-`saml2-sp generate-keys` writes a self-signed RSA certificate, `CN=<--cn, or saml2-sp service provider>, O=saml2-sp`, with a URI subjectAltName of the entityID; it is never named after the entityID's host (the install script uses `--cn "saml2-sp-c demo SP"`). `saml2-sp metadata` writes the service-provider metadata.
+`saml2-sp generate-keys` writes a key and a self-signed certificate (RSA 3072 by default; `--type` ec-p256, ec-p384, ec-p521, ml-dsa-44, ml-dsa-65, ml-dsa-87, slh-dsa-sha2-128s, slh-dsa-shake-128s; `--type ml-kem-512|768|1024 --issuer-key sp.key --issuer-cert sp.crt` writes an ML-KEM encryption key whose certificate the signing key issues, keyUsage `keyEncipherment`), `CN=<--cn, or saml2-sp service provider>, O=saml2-sp`, with a URI subjectAltName of the entityID; it is never named after the entityID's host (the install script uses `--cn "saml2-sp-c demo SP"`). `saml2-sp metadata` writes the service-provider metadata.
 
 ## Shared Signals
 
@@ -101,6 +106,10 @@ The library is meant for a web application that serves many people at once on ma
 - **A pending sign-in belongs to the browser that started it.** `login` returns the AuthnRequest id; keep it with that browser (the demo seals it into a cookie on the ACS path) and pass only that browser's ids to `acs`, never a process-wide list. An unsolicited response is accepted only with `allowUnsolicited`.
 - **C getters that return `const char*`** (`iya_saml_entity_id`, `iya_saml_acs_url`, `iya_saml_request_binding`, `iya_saml_response_binding`, `iya_saml_idp_entity_id`, `iya_saml_idp_sso`, `iya_saml_ssf_client_certificate`, `iya_saml_ssf_client_key`) point into the handle's fixed configuration: they never change, are safe to read from any thread, and are valid until `iya_saml_sp_free`. `iya_saml_event_uri` returns a static string. Every other string the C API returns is the caller's: free a single string with `iya_saml_string_free`, and the structures with `iya_saml_login_free`, `iya_saml_login_request_free` and `iya_saml_decision_free`. Strings copied into a caller's buffer (`iya_saml_receiver_stream_id` and the like) are copies.
 - **Sessions are the application's.** SAML has no refresh; a session lives until the assertion's `SessionNotOnOrAfter` or the application's own limit. An application that keeps sessions in a store shared by several threads or processes removes a session and untracks it together, and a sign-out, an ended session from the receiver, and a new sign-in for the same browser must not resurrect one another's rows: replace an entry only if it is still present, under one lock or one transaction per session.
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
 ## Tests
 

@@ -141,13 +141,6 @@ std::string compact_text(xmlNodePtr el) {
   return out;
 }
 
-const EVP_MD* hash_for_sig(const std::string& alg) {
-  if (alg == kRsaSha256) return EVP_sha256();
-  if (alg == kRsaSha384) return EVP_sha384();
-  if (alg == kRsaSha512) return EVP_sha512();
-  return nullptr;
-}
-
 const EVP_MD* hash_for_digest(const std::string& alg) {
   if (alg == kDigest256) return EVP_sha256();
   if (alg == kDigest384) return EVP_sha384();
@@ -229,6 +222,17 @@ xmlNodePtr remove_enveloped(xmlNodePtr node, xmlNodePtr signature) {
   xmlDocPtr doc = xmlNewDoc(BAD_CAST "1.0");
   xmlNodePtr copy = xmlDocCopyNode(node, doc, 1);
   xmlDocSetRootElement(doc, copy);
+  // The copy keeps the namespaces in scope at the element (the nearest declaration
+  // of a prefix wins), so an inclusive canonicalization after this transform
+  // renders what it would render in the original document.
+  std::set<std::string> seen;
+  for (xmlNsPtr ns = copy->nsDef; ns; ns = ns->next) seen.insert(prefix_key(ns));
+  for (xmlNodePtr parent = node->parent; parent && parent->type == XML_ELEMENT_NODE; parent = parent->parent) {
+    for (xmlNsPtr ns = parent->nsDef; ns; ns = ns->next) {
+      if (!seen.insert(prefix_key(ns)).second) continue;
+      xmlNewNs(copy, ns->href, ns->prefix);
+    }
+  }
   std::string original;
   auto values = child_elements(signature, kNsDsig, "SignatureValue");
   if (!values.empty()) original = compact_text(values[0]);
@@ -291,6 +295,8 @@ xmlNsPtr ds_ns(xmlNodePtr node) {
 }
 
 }  // namespace
+
+std::string canonical_xml(xmlNodePtr node, const std::string& algorithm) { return canonicalize(node, algorithm, ""); }
 
 std::string escape_xml(const std::string& value) {
   std::string out;
@@ -489,8 +495,10 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
     throw Failure("signature", what + "'s signature uses the canonicalization " + (c14n_alg.empty() ? "(none)" : c14n_alg) + ", which is refused");
   }
   std::string sig_alg = algorithm_of(signed_info, "SignatureMethod");
-  const EVP_MD* sig_md = hash_for_sig(sig_alg);
-  if (!sig_md) throw Failure("signature", what + "'s signature uses " + (sig_alg.empty() ? "(none)" : sig_alg) + ", which is refused (SHA-1 and non-RSA algorithms are not accepted)");
+  if (!sigalg::xml_method_supported(sig_alg)) {
+    throw Failure("signature", what + "'s signature uses " + (sig_alg.empty() ? "(none)" : sig_alg) +
+                                   ", which is refused (accepted: " + sigalg::xml_signature_method_list() + "; SHA-1 is not)");
+  }
   auto refs = child_elements(signed_info, kNsDsig, "Reference");
   if (refs.size() != 1) throw Failure("signature", what + "'s signature has " + std::to_string(refs.size()) + " references; exactly one is accepted");
   xmlNodePtr ref = refs[0];
@@ -546,14 +554,18 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
   } catch (...) {
     throw Failure("signature", what + "'s signature does not verify against the identity provider's certificate: the signature value is not base64");
   }
-  std::string hashed = digest_raw(sig_md, signed_bytes);
   bool verified = false;
   for (X509* cert : certs) {
     OwnedKey pub(X509_get_pubkey(cert));
-    if (!pub.key || EVP_PKEY_get_id(pub.key) != EVP_PKEY_RSA) continue;
-    if (rsa_verify_pkcs1(pub.key, signed_bytes, sig_bytes, sig_md)) {
-      verified = true;
-      break;
+    if (!pub.key) continue;
+    try {
+      if (sigalg::verify_xml(pub.key, sig_alg, signed_bytes, reinterpret_cast<const unsigned char*>(sig_bytes.data()),
+                             sig_bytes.size())) {
+        verified = true;
+        break;
+      }
+    } catch (const sigalg::Unavailable& unavailable) {
+      throw Failure("signature", what + "'s signature cannot be verified: " + unavailable.what());
     }
   }
   if (!verified) throw Failure("signature", what + "'s signature does not verify against the identity provider's certificate: the signature does not verify");
@@ -580,12 +592,20 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
   return canonical;
 }
 
-std::string sign_enveloped(const std::string& xml, const std::string& element_id, EVP_PKEY* key, X509* cert) {
+std::string sign_enveloped(const std::string& xml, const std::string& element_id, const sigalg::Signer& signer, const std::string& method, X509* cert) {
+  std::string digest_uri;
+  try {
+    digest_uri = sigalg::xml_digest_for(method);
+  } catch (const std::exception& e) {
+    throw Failure("signature", e.what());
+  }
+  const EVP_MD* digest_md = digest_uri == kDigest512 ? EVP_sha512() : digest_uri == kDigest384 ? EVP_sha384() : EVP_sha256();
   XmlDoc doc = parse_xml(xml, "the message to sign");
   xmlNodePtr target = element_by_id(doc.root(), element_id);
   if (!target) throw Failure("signature", "no element has ID " + element_id);
   std::string reference = canonicalize(target, kExcC14N, "");
-  std::string digest = b64_encode(digest_raw(EVP_sha256(), reference));
+  std::string digest = b64_encode(digest_raw(digest_md, reference));
+  const std::string& method_uri_text = method;
   xmlNodePtr signature = xmlNewNode(nullptr, BAD_CAST "Signature");
   xmlNsPtr ds = xmlNewNs(signature, BAD_CAST kNsDsig, BAD_CAST "ds");
   xmlSetNs(signature, ds);
@@ -603,8 +623,8 @@ std::string sign_enveloped(const std::string& xml, const std::string& element_id
   xmlNewNs(signed_info, BAD_CAST kNsDsig, BAD_CAST "ds");
   xmlNodePtr c14n = xmlNewChild(signed_info, ds, BAD_CAST "CanonicalizationMethod", nullptr);
   xmlNewProp(c14n, BAD_CAST "Algorithm", BAD_CAST kExcC14N);
-  xmlNodePtr method = xmlNewChild(signed_info, ds, BAD_CAST "SignatureMethod", nullptr);
-  xmlNewProp(method, BAD_CAST "Algorithm", BAD_CAST kRsaSha256);
+  xmlNodePtr method_el = xmlNewChild(signed_info, ds, BAD_CAST "SignatureMethod", nullptr);
+  xmlNewProp(method_el, BAD_CAST "Algorithm", BAD_CAST method_uri_text.c_str());
   xmlNodePtr ref = xmlNewChild(signed_info, ds, BAD_CAST "Reference", nullptr);
   xmlNewProp(ref, BAD_CAST "URI", BAD_CAST ("#" + element_id).c_str());
   xmlNodePtr transforms = xmlNewChild(ref, ds, BAD_CAST "Transforms", nullptr);
@@ -613,15 +633,20 @@ std::string sign_enveloped(const std::string& xml, const std::string& element_id
   xmlNodePtr exc = xmlNewChild(transforms, ds, BAD_CAST "Transform", nullptr);
   xmlNewProp(exc, BAD_CAST "Algorithm", BAD_CAST kExcC14N);
   xmlNodePtr digest_method = xmlNewChild(ref, ds, BAD_CAST "DigestMethod", nullptr);
-  xmlNewProp(digest_method, BAD_CAST "Algorithm", BAD_CAST kDigest256);
+  xmlNewProp(digest_method, BAD_CAST "Algorithm", BAD_CAST digest_uri.c_str());
   xmlNewChild(ref, ds, BAD_CAST "DigestValue", BAD_CAST digest.c_str());
   xmlNodePtr sig_value = xmlNewChild(signature, ds, BAD_CAST "SignatureValue", nullptr);
   xmlNodePtr key_info = xmlNewChild(signature, ds, BAD_CAST "KeyInfo", nullptr);
   xmlNodePtr data = xmlNewChild(key_info, ds, BAD_CAST "X509Data", nullptr);
   xmlNewChild(data, ds, BAD_CAST "X509Certificate", BAD_CAST certificate_der_b64(cert).c_str());
   std::string signed_bytes = canonicalize(signed_info, kExcC14N, "");
-  std::string sig = rsa_sign_pkcs1(key, signed_bytes, EVP_sha256());
-  xmlNodeSetContent(sig_value, BAD_CAST b64_encode(sig).c_str());
+  std::vector<unsigned char> sig;
+  try {
+    sig = signer.sign_xml(method, signed_bytes.data(), signed_bytes.size());
+  } catch (const std::exception& e) {
+    throw Failure("signature", e.what());
+  }
+  xmlNodeSetContent(sig_value, BAD_CAST b64_encode(sig.data(), sig.size()).c_str());
   return serialize_xml(doc.root());
 }
 

@@ -46,7 +46,7 @@ class IyaSaml2SpConan(ConanFile):
         cmake_layout(self, src_folder="src")
 
     def requirements(self):
-        self.requires("openssl/[>=3 <4]")
+        self.requires("openssl/[>=3.5 <4]")
         self.requires("libxml2/[>=2.12 <3]")
         self.requires("zlib/[>=1.2.11 <2]")
 

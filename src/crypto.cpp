@@ -16,6 +16,7 @@
 #include <zlib.h>
 
 #include <array>
+#include <map>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -92,24 +93,9 @@ std::string certificate_der_b64(X509* cert) {
   return b64_encode(der);
 }
 
-std::string rsa_kind(EVP_PKEY* key) {
-  int id = EVP_PKEY_get_id(key);
-  if (id == EVP_PKEY_RSA) return "";
-  if (id == EVP_PKEY_EC) return "ec";
-  if (id == EVP_PKEY_ED25519) return "ed25519";
-  const char* name = EVP_PKEY_get0_type_name(key);
-  return name ? name : "unknown";
-}
-
-bool same_rsa_public(EVP_PKEY* key, X509* cert) {
-  if (EVP_PKEY_get_id(key) != EVP_PKEY_RSA) return false;
-  OwnedKey pub(X509_get_pubkey(cert));
-  if (!pub.key || EVP_PKEY_get_id(pub.key) != EVP_PKEY_RSA) return false;
-  std::string n1 = bn_param(key, "n");
-  std::string n2 = bn_param(pub.key, "n");
-  std::string e1 = bn_param(key, "e");
-  std::string e2 = bn_param(pub.key, "e");
-  return !n1.empty() && n1 == n2 && e1 == e2;
+bool same_public_key(EVP_PKEY* key, X509* cert) {
+  EVP_PKEY* pub = cert ? X509_get0_pubkey(cert) : nullptr;
+  return key && pub && EVP_PKEY_eq(key, pub) == 1;
 }
 
 std::string fingerprint_sha256(X509* cert) {
@@ -146,17 +132,64 @@ std::string valid_to_text(X509* cert) {
   return replaced;
 }
 
+const std::vector<std::string>& key_types() {
+  static const std::vector<std::string> types = {"rsa", "ec-p256", "ec-p384", "ec-p521", "ml-dsa-44", "ml-dsa-65", "ml-dsa-87",
+                                                 "slh-dsa-sha2-128s", "slh-dsa-shake-128s", "ml-kem-512", "ml-kem-768", "ml-kem-1024"};
+  return types;
+}
+
+namespace {
+
+OwnedKey generate_key(const std::string& type, int bits) {
+  EVP_PKEY_CTX* ctx = nullptr;
+  if (type == "rsa") {
+    if (bits < 2048) throw Failure("config", "an RSA key of " + std::to_string(bits) + " bits is too small; 2048 or more is required");
+    ctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
+  } else if (type == "ec-p256" || type == "ec-p384" || type == "ec-p521") {
+    ctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
+  } else {
+    static const std::map<std::string, const char*> names = {
+        {"ml-dsa-44", "ML-DSA-44"},   {"ml-dsa-65", "ML-DSA-65"},   {"ml-dsa-87", "ML-DSA-87"},     {"slh-dsa-sha2-128s", "SLH-DSA-SHA2-128s"},
+        {"slh-dsa-shake-128s", "SLH-DSA-SHAKE-128s"}, {"ml-kem-512", "ML-KEM-512"}, {"ml-kem-768", "ML-KEM-768"}, {"ml-kem-1024", "ML-KEM-1024"}};
+    auto found = names.find(type);
+    if (found == names.end()) {
+      std::string all;
+      for (const auto& t : key_types()) all += (all.empty() ? "" : ", ") + t;
+      throw Failure("config", "the key type " + type + " is not one of " + all);
+    }
+    ctx = EVP_PKEY_CTX_new_from_name(nullptr, found->second, nullptr);
+  }
+  OwnedKey key;
+  bool ok = ctx && EVP_PKEY_keygen_init(ctx) == 1;
+  if (ok && type == "rsa") ok = EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) == 1;
+  if (ok && type.rfind("ec-", 0) == 0) {
+    const char* group = type == "ec-p256" ? "P-256" : type == "ec-p384" ? "P-384" : "P-521";
+    ok = EVP_PKEY_CTX_set_group_name(ctx, group) == 1;
+  }
+  if (ok) ok = EVP_PKEY_keygen(ctx, &key.key) == 1;
+  EVP_PKEY_CTX_free(ctx);
+  if (!ok) throw Failure("config", "the " + type + " key could not be generated");
+  return key;
+}
+
+// The digest X509_sign takes for a key: SHA-256 for RSA and EC; none for ML-DSA and SLH-DSA.
+const EVP_MD* cert_md(EVP_PKEY* key) { return EVP_PKEY_is_a(key, "RSA") || EVP_PKEY_is_a(key, "EC") ? EVP_sha256() : nullptr; }
+
+}  // namespace
+
 KeyPair make_key_pair(const std::string& common_name, int days, int bits, const std::string& organization, const std::string& san_uri) {
+  return make_typed_key_pair("rsa", common_name, days, bits, organization, san_uri, nullptr, nullptr);
+}
+
+KeyPair make_typed_key_pair(const std::string& type, const std::string& common_name, int days, int bits, const std::string& organization,
+                            const std::string& san_uri, EVP_PKEY* issuer_key, X509* issuer_cert) {
   if (days <= 0) days = 1095;
   if (bits == 0) bits = 3072;
-  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
-  if (!ctx) throw Failure("config", "the key could not be generated");
-  OwnedKey key;
-  if (EVP_PKEY_keygen_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_keygen_bits(ctx, bits) != 1 || EVP_PKEY_keygen(ctx, &key.key) != 1) {
-    EVP_PKEY_CTX_free(ctx);
-    throw Failure("config", "the key could not be generated");
-  }
-  EVP_PKEY_CTX_free(ctx);
+  bool kem = type.rfind("ml-kem-", 0) == 0;
+  if (kem && (!issuer_key || !issuer_cert))
+    throw Failure("config", "an ML-KEM key cannot sign its own certificate; give the SP's signing key and certificate as the issuer");
+  if (issuer_key && issuer_cert && !same_public_key(issuer_key, issuer_cert)) throw Failure("config", "the issuer certificate is not for the issuer key");
+  OwnedKey key = generate_key(type, bits);
   OwnedCert cert(X509_new());
   if (!cert.cert) throw Failure("config", "the certificate could not be generated");
   X509_set_version(cert.cert, 2);
@@ -173,18 +206,22 @@ KeyPair make_key_pair(const std::string& common_name, int days, int bits, const 
   if (!organization.empty()) {
     X509_NAME_add_entry_by_txt(name, "O", MBSTRING_UTF8, reinterpret_cast<const unsigned char*>(organization.c_str()), -1, -1, 0);
   }
-  X509_set_issuer_name(cert.cert, name);
+  X509_set_issuer_name(cert.cert, issuer_cert ? X509_get_subject_name(issuer_cert) : name);
   X509_set_pubkey(cert.cert, key.key);
   X509_EXTENSION* usage = nullptr;
   X509V3_CTX v3;
   X509V3_set_ctx_nodb(&v3);
-  X509V3_set_ctx(&v3, cert.cert, cert.cert, nullptr, nullptr, 0);
-  usage = X509V3_EXT_conf_nid(nullptr, &v3, NID_key_usage, "digitalSignature,keyEncipherment");
+  X509V3_set_ctx(&v3, issuer_cert ? issuer_cert : cert.cert, cert.cert, nullptr, nullptr, 0);
+  const char* usage_text = kem ? "critical,keyEncipherment"
+                           : type == "rsa"          ? "digitalSignature,keyEncipherment"
+                           : type.rfind("ec-", 0) == 0 ? "digitalSignature,keyAgreement"
+                                                      : "digitalSignature";
+  usage = X509V3_EXT_conf_nid(nullptr, &v3, NID_key_usage, usage_text);
   if (usage) {
     X509_add_ext(cert.cert, usage, -1);
     X509_EXTENSION_free(usage);
   }
-  X509_EXTENSION* ext = X509V3_EXT_conf_nid(nullptr, &v3, NID_ext_key_usage, "serverAuth,clientAuth");
+  X509_EXTENSION* ext = kem ? nullptr : X509V3_EXT_conf_nid(nullptr, &v3, NID_ext_key_usage, "serverAuth,clientAuth");
   if (ext) {
     X509_add_ext(cert.cert, ext, -1);
     X509_EXTENSION_free(ext);
@@ -201,7 +238,8 @@ KeyPair make_key_pair(const std::string& common_name, int days, int bits, const 
     X509_add_ext(cert.cert, bc, -1);
     X509_EXTENSION_free(bc);
   }
-  if (X509_sign(cert.cert, key.key, EVP_sha256()) == 0) throw Failure("config", "the certificate could not be generated");
+  EVP_PKEY* signing = issuer_key ? issuer_key : key.key;
+  if (X509_sign(cert.cert, signing, cert_md(signing)) == 0) throw Failure("config", "the certificate could not be generated");
   KeyPair pair;
   pair.private_key_pem = private_key_to_pem(key.key);
   pair.certificate_pem = certificate_to_pem(cert.cert);
@@ -298,99 +336,6 @@ std::string rsa_sign_pkcs1(EVP_PKEY* key, const std::string& data, const EVP_MD*
   return out;
 }
 
-bool rsa_verify_pkcs1(EVP_PKEY* key, const std::string& data, const std::string& sig, const EVP_MD* md) {
-  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-  if (!ctx) return false;
-  int ok = EVP_DigestVerifyInit(ctx, nullptr, md, nullptr, key);
-  if (ok == 1) ok = EVP_DigestVerifyUpdate(ctx, data.data(), data.size());
-  if (ok == 1) ok = EVP_DigestVerifyFinal(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size());
-  EVP_MD_CTX_free(ctx);
-  return ok == 1;
-}
-
-std::string rsa_oaep_decrypt(EVP_PKEY* key, const std::string& blob, const EVP_MD* md) {
-  EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new(key, nullptr);
-  if (!ctx) throw Failure("decryption", "the content key could not be unwrapped with this service provider's key");
-  size_t len = 0;
-  if (EVP_PKEY_decrypt_init(ctx) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx, RSA_PKCS1_OAEP_PADDING) != 1 || EVP_PKEY_CTX_set_rsa_oaep_md(ctx, md) != 1 ||
-      EVP_PKEY_CTX_set_rsa_mgf1_md(ctx, md) != 1 ||
-      EVP_PKEY_decrypt(ctx, nullptr, &len, reinterpret_cast<const unsigned char*>(blob.data()), blob.size()) != 1) {
-    EVP_PKEY_CTX_free(ctx);
-    throw Failure("decryption", "the content key could not be unwrapped with this service provider's key");
-  }
-  std::string out(len, '\0');
-  if (EVP_PKEY_decrypt(ctx, reinterpret_cast<unsigned char*>(out.data()), &len, reinterpret_cast<const unsigned char*>(blob.data()), blob.size()) != 1) {
-    EVP_PKEY_CTX_free(ctx);
-    throw Failure("decryption", "the content key could not be unwrapped with this service provider's key");
-  }
-  EVP_PKEY_CTX_free(ctx);
-  out.resize(len);
-  return out;
-}
-
-std::string aes_gcm_decrypt(const std::string& key, const std::string& blob) {
-  if (blob.size() < 12 + 16) throw Failure("decryption", "the ciphertext is too short");
-  const EVP_CIPHER* cipher = nullptr;
-  if (key.size() == 16) cipher = EVP_aes_128_gcm();
-  else if (key.size() == 24) cipher = EVP_aes_192_gcm();
-  else if (key.size() == 32) cipher = EVP_aes_256_gcm();
-  else throw Failure("decryption", "the content could not be decrypted");
-  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-  if (!ctx) throw Failure("decryption", "the content could not be decrypted");
-  std::string plain(blob.size(), '\0');
-  int len = 0;
-  int total = 0;
-  const auto* iv = reinterpret_cast<const unsigned char*>(blob.data());
-  const auto* ct = iv + 12;
-  int ct_len = static_cast<int>(blob.size() - 12 - 16);
-  const auto* tag = iv + 12 + ct_len;
-  bool ok = EVP_DecryptInit_ex(ctx, cipher, nullptr, nullptr, nullptr) == 1 && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
-            EVP_DecryptInit_ex(ctx, nullptr, nullptr, reinterpret_cast<const unsigned char*>(key.data()), iv) == 1 &&
-            EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char*>(plain.data()), &len, ct, ct_len) == 1;
-  total = len;
-  if (ok) ok = EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, const_cast<unsigned char*>(tag)) == 1;
-  if (ok) ok = EVP_DecryptFinal_ex(ctx, reinterpret_cast<unsigned char*>(plain.data()) + total, &len) == 1;
-  EVP_CIPHER_CTX_free(ctx);
-  if (!ok) throw Failure("decryption", "the content could not be decrypted");
-  total += len;
-  plain.resize(static_cast<size_t>(total));
-  return plain;
-}
-
-std::string aes_cbc_decrypt(const std::string& key, const std::string& blob) {
-  if (blob.size() < 32 || blob.size() % 16 != 0) throw Failure("decryption", "the ciphertext is not a whole number of blocks");
-  const EVP_CIPHER* cipher = nullptr;
-  if (key.size() == 16) cipher = EVP_aes_128_cbc();
-  else if (key.size() == 24) cipher = EVP_aes_192_cbc();
-  else if (key.size() == 32) cipher = EVP_aes_256_cbc();
-  else throw Failure("decryption", "the content could not be decrypted");
-  EVP_CIPHER_CTX* ctx = EVP_CIPHER_CTX_new();
-  if (!ctx) throw Failure("decryption", "the content could not be decrypted");
-  std::string plain(blob.size(), '\0');
-  int len = 0;
-  int total = 0;
-  const auto* iv = reinterpret_cast<const unsigned char*>(blob.data());
-  const auto* ct = iv + 16;
-  int ct_len = static_cast<int>(blob.size() - 16);
-  bool ok = EVP_DecryptInit_ex(ctx, cipher, nullptr, reinterpret_cast<const unsigned char*>(key.data()), iv) == 1;
-  if (ok) EVP_CIPHER_CTX_set_padding(ctx, 0);
-  if (ok) ok = EVP_DecryptUpdate(ctx, reinterpret_cast<unsigned char*>(plain.data()), &len, ct, ct_len) == 1;
-  total = len;
-  if (ok) ok = EVP_DecryptFinal_ex(ctx, reinterpret_cast<unsigned char*>(plain.data()) + total, &len) == 1;
-  EVP_CIPHER_CTX_free(ctx);
-  if (!ok) throw Failure("decryption", "the content could not be decrypted");
-  total += len;
-  plain.resize(static_cast<size_t>(total));
-  if (plain.empty()) throw Failure("decryption", "the decrypted content is not padded as XML Encryption pads it");
-  unsigned char pad = static_cast<unsigned char>(plain.back());
-  if (pad < 1 || pad > 16 || pad > plain.size()) throw Failure("decryption", "the decrypted content is not padded as XML Encryption pads it");
-  for (size_t i = plain.size() - pad; i < plain.size(); i++) {
-    if (static_cast<unsigned char>(plain[i]) != pad) throw Failure("decryption", "the decrypted content is not padded as XML Encryption pads it");
-  }
-  plain.resize(plain.size() - pad);
-  return plain;
-}
-
 std::string deflate_raw(const std::string& data) {
   z_stream stream {};
   if (deflateInit2(&stream, Z_DEFAULT_COMPRESSION, Z_DEFLATED, -15, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
@@ -441,150 +386,6 @@ std::string inflate_raw(const std::string& data) {
   }
   inflateEnd(&stream);
   return out;
-}
-
-namespace {
-
-bool pss_verify(EVP_PKEY* key, const EVP_MD* md, const std::string& data, const std::string& sig) {
-  EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-  EVP_PKEY_CTX* pctx = nullptr;
-  if (!ctx) return false;
-  bool ok = EVP_DigestVerifyInit(ctx, &pctx, md, nullptr, key) == 1;
-  if (ok) ok = EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) == 1;
-  if (ok) ok = EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) == 1;
-  if (ok) ok = EVP_DigestVerifyUpdate(ctx, data.data(), data.size()) == 1;
-  if (ok) ok = EVP_DigestVerifyFinal(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size()) == 1;
-  EVP_MD_CTX_free(ctx);
-  return ok;
-}
-
-std::string ecdsa_der(const std::string& sig, size_t size) {
-  if (sig.size() != size * 2) return "";
-  auto part = [&](const unsigned char* raw) {
-    size_t start = 0;
-    while (start + 1 < size && raw[start] == 0) start++;
-    bool pad = (raw[start] & 0x80) != 0;
-    std::string out;
-    out.push_back(0x02);
-    out.push_back(static_cast<char>(size - start + (pad ? 1 : 0)));
-    if (pad) out.push_back(0);
-    out.append(reinterpret_cast<const char*>(raw + start), size - start);
-    return out;
-  };
-  std::string r = part(reinterpret_cast<const unsigned char*>(sig.data()));
-  std::string s = part(reinterpret_cast<const unsigned char*>(sig.data() + size));
-  std::string out;
-  out.push_back(0x30);
-  out.push_back(static_cast<char>(r.size() + s.size()));
-  out += r;
-  out += s;
-  return out;
-}
-
-}  // namespace
-
-bool jws_verify(EVP_PKEY* key, const std::string& alg, const std::string& data, const std::string& sig) {
-  if (alg == "EdDSA" || alg == "Ed25519") {
-    EVP_MD_CTX* ctx = EVP_MD_CTX_new();
-    if (!ctx) return false;
-    int ok = EVP_DigestVerifyInit(ctx, nullptr, nullptr, nullptr, key);
-    if (ok == 1) ok = EVP_DigestVerify(ctx, reinterpret_cast<const unsigned char*>(sig.data()), sig.size(), reinterpret_cast<const unsigned char*>(data.data()), data.size());
-    EVP_MD_CTX_free(ctx);
-    return ok == 1;
-  }
-  const EVP_MD* md = EVP_sha256();
-  size_t ec_size = 32;
-  bool pss = false;
-  bool ec = false;
-  if (alg == "RS256" || alg == "PS256" || alg == "ES256") md = EVP_sha256();
-  if (alg == "RS384" || alg == "PS384" || alg == "ES384") {
-    md = EVP_sha384();
-    ec_size = 48;
-  }
-  if (alg == "RS512" || alg == "PS512" || alg == "ES512") {
-    md = EVP_sha512();
-    ec_size = 66;
-  }
-  if (alg.size() >= 2 && alg[0] == 'P') pss = true;
-  if (alg.size() >= 2 && alg[0] == 'E') ec = true;
-  if (pss) return pss_verify(key, md, data, sig);
-  if (ec) {
-    std::string der = ecdsa_der(sig, ec_size);
-    if (der.empty()) return false;
-    return rsa_verify_pkcs1(key, data, der, md);
-  }
-  return rsa_verify_pkcs1(key, data, sig, md);
-}
-
-OwnedKey jwk_to_key(const Json& jwk) {
-  std::string kty = jwk.str_or("kty");
-  std::string kid = jwk.str_or("kid");
-  try {
-    if (kty == "RSA") {
-      std::string n = b64url_decode(jwk.str_or("n"), "key");
-      std::string e = b64url_decode(jwk.str_or("e"), "key");
-      BIGNUM* bn = BN_bin2bn(reinterpret_cast<const unsigned char*>(n.data()), static_cast<int>(n.size()), nullptr);
-      BIGNUM* be = BN_bin2bn(reinterpret_cast<const unsigned char*>(e.data()), static_cast<int>(e.size()), nullptr);
-      OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
-      OSSL_PARAM_BLD_push_BN(bld, "n", bn);
-      OSSL_PARAM_BLD_push_BN(bld, "e", be);
-      OSSL_PARAM* params = OSSL_PARAM_BLD_to_param(bld);
-      EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr);
-      EVP_PKEY* key = nullptr;
-      if (ctx && EVP_PKEY_fromdata_init(ctx) == 1) EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params);
-      OSSL_PARAM_free(params);
-      OSSL_PARAM_BLD_free(bld);
-      EVP_PKEY_CTX_free(ctx);
-      BN_free(bn);
-      BN_free(be);
-      if (!key) throw Failure("signature", "the transmitter's key " + kid + " cannot be read: unsupported kty RSA");
-      return OwnedKey(key);
-    }
-    if (kty == "EC") {
-      std::string crv = jwk.str_or("crv");
-      std::string curve = crv == "P-256" ? "P-256" : crv == "P-384" ? "P-384" : crv == "P-521" ? "P-521" : "";
-      if (curve.empty()) throw Failure("signature", "the transmitter's key " + kid + " cannot be read: unsupported curve");
-      std::string x = b64url_decode(jwk.str_or("x"), "key");
-      std::string y = b64url_decode(jwk.str_or("y"), "key");
-      unsigned char one = 0x04;
-      std::string pub;
-      pub.push_back(static_cast<char>(one));
-      pub += x;
-      pub += y;
-      OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
-      OSSL_PARAM_BLD_push_utf8_string(bld, "group", curve.data(), curve.size());
-      OSSL_PARAM_BLD_push_octet_string(bld, "pub", pub.data(), pub.size());
-      OSSL_PARAM* params = OSSL_PARAM_BLD_to_param(bld);
-      EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "EC", nullptr);
-      EVP_PKEY* key = nullptr;
-      if (ctx && EVP_PKEY_fromdata_init(ctx) == 1) EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params);
-      OSSL_PARAM_free(params);
-      OSSL_PARAM_BLD_free(bld);
-      EVP_PKEY_CTX_free(ctx);
-      if (!key) throw Failure("signature", "the transmitter's key " + kid + " cannot be read: unsupported curve");
-      return OwnedKey(key);
-    }
-    if (kty == "OKP") {
-      std::string x = b64url_decode(jwk.str_or("x"), "key");
-      if (x.size() != 32) throw Failure("signature", "the transmitter's key " + kid + " cannot be read: bad OKP length");
-      OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
-      OSSL_PARAM_BLD_push_octet_string(bld, "pub", x.data(), x.size());
-      OSSL_PARAM* params = OSSL_PARAM_BLD_to_param(bld);
-      EVP_PKEY_CTX* ctx = EVP_PKEY_CTX_new_from_name(nullptr, "ED25519", nullptr);
-      EVP_PKEY* key = nullptr;
-      if (ctx && EVP_PKEY_fromdata_init(ctx) == 1) EVP_PKEY_fromdata(ctx, &key, EVP_PKEY_PUBLIC_KEY, params);
-      OSSL_PARAM_free(params);
-      OSSL_PARAM_BLD_free(bld);
-      EVP_PKEY_CTX_free(ctx);
-      if (!key) throw Failure("signature", "the transmitter's key " + kid + " cannot be read: bad OKP length");
-      return OwnedKey(key);
-    }
-  } catch (const Failure&) {
-    throw;
-  } catch (...) {
-    throw Failure("signature", "the transmitter's key " + kid + " cannot be read: unsupported kty " + kty);
-  }
-  throw Failure("signature", "the transmitter's key " + kid + " cannot be read: unsupported kty " + kty);
 }
 
 }  // namespace iya::saml

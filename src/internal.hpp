@@ -4,6 +4,8 @@
 #pragma once
 
 #include "iya/saml.hpp"
+#include "sigalg.hpp"
+#include "signer.hpp"
 
 #include <openssl/evp.h>
 #include <openssl/x509.h>
@@ -116,13 +118,17 @@ OwnedCert load_certificate(const std::string& pem);
 std::string certificate_to_pem(X509* cert);
 std::string private_key_to_pem(EVP_PKEY* key);
 std::string certificate_der_b64(X509* cert);
-std::string rsa_kind(EVP_PKEY* key);
-bool same_rsa_public(EVP_PKEY* key, X509* cert);
+// The certificate's SubjectPublicKeyInfo is the key's public half.
+bool same_public_key(EVP_PKEY* key, X509* cert);
 std::string fingerprint_sha256(X509* cert);
 std::string valid_to_text(X509* cert);
 // organization and san_uri are left out when empty.
 KeyPair make_key_pair(const std::string& common_name, int days, int bits, const std::string& organization = "",
                       const std::string& san_uri = "");
+// type is one of key_types(); bits is for RSA (2048 or more). An ML-KEM key's
+// certificate is issued by issuer_key / issuer_cert (an ML-KEM key cannot sign).
+KeyPair make_typed_key_pair(const std::string& type, const std::string& common_name, int days, int bits, const std::string& organization,
+                            const std::string& san_uri, EVP_PKEY* issuer_key, X509* issuer_cert);
 
 std::string b64_encode(const unsigned char* data, size_t len);
 std::string b64_encode(const std::string& data);
@@ -133,14 +139,8 @@ std::string b64url_decode(const std::string& in, const std::string& what);
 std::string sha256_raw(const std::string& data);
 std::string sha1_raw(const std::string& data);
 std::string rsa_sign_pkcs1(EVP_PKEY* key, const std::string& data, const EVP_MD* md);
-bool rsa_verify_pkcs1(EVP_PKEY* key, const std::string& data, const std::string& sig, const EVP_MD* md);
-std::string rsa_oaep_decrypt(EVP_PKEY* key, const std::string& blob, const EVP_MD* md);
-std::string aes_gcm_decrypt(const std::string& key, const std::string& blob);
-std::string aes_cbc_decrypt(const std::string& key, const std::string& blob);
 std::string deflate_raw(const std::string& data);
 std::string inflate_raw(const std::string& data);
-bool jws_verify(EVP_PKEY* key, const std::string& alg, const std::string& data, const std::string& sig);
-OwnedKey jwk_to_key(const Json& jwk);
 
 struct HttpResult {
   int status = 0;
@@ -179,7 +179,11 @@ struct XmlDoc {
 
 XmlDoc parse_xml(const std::string& text, const std::string& what);
 std::string serialize_xml(xmlNodePtr node);
-std::string sign_enveloped(const std::string& xml, const std::string& element_id, EVP_PKEY* key, X509* cert);
+// An enveloped signature on the element whose ID is element_id: exclusive C14N, the
+// digest xml_digest_for(method) names, the SignatureValue from signer.sign_xml.
+std::string sign_enveloped(const std::string& xml, const std::string& element_id, const sigalg::Signer& signer, const std::string& method, X509* cert);
+// The node canonicalized with algorithm (a C14N URI), no InclusiveNamespaces.
+std::string canonical_xml(xmlNodePtr node, const std::string& algorithm);
 std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, const std::string& what);
 void assert_unique_ids(xmlNodePtr root);
 bool same_element(xmlNodePtr el, const char* ns, const char* local);
@@ -202,6 +206,16 @@ struct ResolvedConfig {
   std::string private_key_pem;
   OwnedCert certificate;
   std::string certificate_pem;
+  // privateKey as a signer, and the SignatureMethod URI every request is signed with.
+  std::shared_ptr<sigalg::Signer> signer;
+  std::string signature_method;
+  // The key encrypted assertions are opened with: encryptionKey, else privateKey when
+  // it is RSA or EC; null when there is none. encryption_certificate is the one SP
+  // metadata publishes for it (null when it is the signing certificate).
+  OwnedKey decryption_key;
+  OwnedCert encryption_certificate;
+  std::string encryption_certificate_pem;
+  bool allow_cbc = false;
   std::string idp_metadata;
   std::string request_binding = "redirect";
   std::string response_binding = "post";
@@ -238,7 +252,7 @@ struct IdpInfo {
 ResolvedConfig resolve_config(const Json& config, const std::string& base_dir);
 ResolvedConfig read_config_file(const std::string& path, const std::map<std::string, std::string>& overrides);
 IdpInfo read_idp_metadata(const std::string& xml, const std::string& entity_id);
-std::string write_sp_metadata(const std::string& entity_id, const std::string& acs_url, X509* cert, bool want_signed, const std::string& name_id_format);
+std::string write_sp_metadata(const ResolvedConfig& cfg);
 std::string new_id();
 std::string iso_now();
 std::string iso_at(std::chrono::system_clock::time_point when);
@@ -266,7 +280,10 @@ struct Received {
 SamlLogin validate_response(const Received& received, ResolvedConfig& cfg, const IdpInfo& idp, ReplayCache& replay,
                             const std::vector<std::string>& request_ids);
 
-std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY* key);
+std::string node_local(xmlNodePtr node);
+// Decrypts an EncryptedAssertion / EncryptedID / EncryptedAttribute with the SP's
+// decryption key (nullptr: none). AES-CBC only with allow_cbc.
+std::string decrypt_element(xmlNodePtr encrypted, EVP_PKEY* key, bool allow_cbc);
 
 struct RedirectMessage {
   std::string xml;
@@ -274,7 +291,7 @@ struct RedirectMessage {
   bool signed_ok = false;
 };
 
-std::string redirect_query(const std::string& param, const std::string& xml, const std::optional<std::string>& relay, EVP_PKEY* key);
+std::string redirect_query(const std::string& param, const std::string& xml, const std::optional<std::string>& relay, const sigalg::Signer& signer, const std::string& method);
 RedirectMessage read_redirect(const std::string& raw_query, const std::string& param, const std::vector<X509*>& certs);
 std::string read_post(const std::string& value, const std::string& param);
 std::string post_form_html(const std::string& action, const std::vector<std::pair<std::string, std::string>>& fields, const std::string& nonce,
