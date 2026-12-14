@@ -4,6 +4,11 @@ Server-side SAML 2.0 service provider with CAEP and RISC for C and C++. The prot
 
 Version 0.2.1. License: MIT. `develop` and `main` are one commit when this tree is published.
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Using it from CMake
 
 The build installs the library, its public headers and a CMake package. It builds static by
