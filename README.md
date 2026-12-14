@@ -63,7 +63,7 @@ C includes `iya_saml.h`. `iya_saml_create`, `iya_saml_login`, and `iya_saml_acs`
 
 `saml.json` keys are `entityId`, `acsUrl`, `privateKey`, `certificate`, `idpMetadata`, and the optional `signatureAlgorithm`, `encryptionKey`, `encryptionCertificate`, `allowCbcEncryption`, `requestBinding`, `responseBinding`, `idpCa`, `idpEntityId`, `nameIdFormat`, `clockSkewSeconds`, `wantAssertionsSigned`, `wantAssertionsEncrypted`, `allowUnsolicited`, `signals`, `ssf`, and `pep`. A value may be PEM text, a file path, or an `env:` / `file:` placeholder.
 
-- `privateKey` / `certificate`: the SP's signing key and its certificate (the certificate's public key must be the key's). RSA of 2048 bits or more, EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (PKCS#8 PEM). See [Signed by the library](#signed-by-the-library).
+- `privateKey` / `certificate`: the SP's signing key and its certificate (the certificate's public key must be the key's). RSA of 2048 bits or more, EC P-256/P-384/P-521, ML-DSA-44/65/87, SLH-DSA-SHA2-128s or SLH-DSA-SHAKE-128s (PKCS#8 PEM). See [Signed by the library](docs/algorithms.md#signed-by-the-library).
 - `signatureAlgorithm`: the SignatureMethod, a URI or its name after `#` (`ecdsa-sha384`); it must fit `privateKey`. Omitted: the key's own (below).
 - `encryptionKey` / `encryptionCertificate` (both or neither): the key encrypted assertions are opened with, RSA (2048 bits or more), EC P-256/P-384/P-521 or ML-KEM-512/768/1024, and its certificate. Omitted: `privateKey` when it is RSA or EC; an ML-DSA or SLH-DSA SP then decrypts nothing, and `wantAssertionsEncrypted: true` is refused at load.
 - `allowCbcEncryption` (default `false`): accept AES-CBC content encryption, which has no integrity check.
