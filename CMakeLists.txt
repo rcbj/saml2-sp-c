@@ -200,6 +200,15 @@ foreach(name ${CONCURRENCY_CASES})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
 endforeach()
 add_test(NAME TestCppApiLinksTheSameLibrary COMMAND cpp_api_test)
+# The install script's Iya-Transaction-ID handling (scripts/admin_transactions.py), through its
+# unit tests against a stubbed HTTP layer.
+find_program(IYA_SAML_PYTHON3 python3)
+if(IYA_SAML_PYTHON3)
+  add_test(NAME TestInstallScriptTransactionIdentifiers
+           COMMAND ${IYA_SAML_PYTHON3} -m unittest -v test_admin_transactions)
+  set_tests_properties(TestInstallScriptTransactionIdentifiers PROPERTIES
+                       WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}/scripts TIMEOUT 60)
+endif()
 # The signature interop vectors (tests/vectors, made by iya-sts's signer) through
 # iya_saml_verify_jws and iya_saml_signature_verifies.
 add_executable(sig_vectors tests/sig_vectors.cpp)

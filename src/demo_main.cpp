@@ -91,6 +91,10 @@ std::once_flag g_sp_once;
 std::unique_ptr<iya::saml::SignalsReceiver> g_receiver;
 std::thread g_receiver_thread;
 
+// Browsers do not separate cookies by port, so two demos on one host must not share a cookie
+// name: each of this demo's is named after the repository.
+constexpr const char* kSessionCookie = "saml2_sp_c_sid";
+constexpr const char* kPendingCookie = "saml2_sp_c_pending";
 constexpr auto kSession = std::chrono::hours(8);
 constexpr const char* kSessionRevoked = "https://schemas.openid.net/secevent/caep/event-type/session-revoked";
 constexpr const char* kSignedInCsp =
@@ -744,7 +748,7 @@ void handle(int fd, const Request& request) {
     provider();
     auto cookies = cookies_of(request);
     Held current;
-    bool signed_in = current_session(cookies["sid"], &current);
+    bool signed_in = current_session(cookies[kSessionCookie], &current);
     iya::saml::Json out;
     out.type = iya::saml::Json::Type::Object;
     iya::saml::Json flag;
@@ -811,7 +815,7 @@ void handle(int fd, const Request& request) {
     if (!sp) problem = "The service provider is not configured yet: " + g_sp_error + ". Run the setup script (python scripts/configure_iya_sts.py).";
     auto cookies = cookies_of(request);
     Held current;
-    bool signed_in = current_session(cookies["sid"], &current);
+    bool signed_in = current_session(cookies[kSessionCookie], &current);
     std::string body = site_nav() + "<h1>SAML service provider</h1>";
     if (!problem.empty() && !signed_in) body += "<p class=\"problem\">" + html_escape(problem) + "</p>";
     std::string scripts;
@@ -857,7 +861,7 @@ void handle(int fd, const Request& request) {
     try {
       iya::saml::LoginRequest made = sp->login(options);
       std::string pending = std::string("{\"ids\":[\"") + made.id + "\"]}";
-      std::vector<std::pair<std::string, std::string>> headers{{"set-cookie", cookie_header("saml_pending", seal(pending), acs_path(*sp), 600, "None")}};
+      std::vector<std::pair<std::string, std::string>> headers{{"set-cookie", cookie_header(kPendingCookie, seal(pending), acs_path(*sp), 600, "None")}};
       if (made.binding == "redirect") {
         headers.push_back({"referrer-policy", "no-referrer"});
         headers.push_back({"location", made.url});
@@ -881,7 +885,7 @@ void handle(int fd, const Request& request) {
       return;
     }
     auto cookies = cookies_of(request);
-    std::string pending = unseal(cookies.count("saml_pending") ? cookies["saml_pending"] : "");
+    std::string pending = unseal(cookies.count(kPendingCookie) ? cookies[kPendingCookie] : "");
     std::vector<std::string> ids;
     try {
       if (!pending.empty()) {
@@ -915,13 +919,13 @@ void handle(int fd, const Request& request) {
       int max_age = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(until - std::chrono::system_clock::now()).count());
       if (max_age < 0) max_age = 0;
       respond(fd, 303, "See Other",
-              {{"set-cookie", cookie_header("saml_pending", "", acs_path(*sp), 0, "None")},
-               {"set-cookie", cookie_header("sid", sid, "/", max_age, "Lax")},
+              {{"set-cookie", cookie_header(kPendingCookie, "", acs_path(*sp), 0, "None")},
+               {"set-cookie", cookie_header(kSessionCookie, sid, "/", max_age, "Lax")},
                {"location", "/"}},
               "");
     } catch (const std::exception& ex) {
       respond(fd, 400, "Bad Request",
-              {{"set-cookie", cookie_header("saml_pending", "", acs_path(*sp), 0, "None")}, {"content-type", "text/html; charset=utf-8"}},
+              {{"set-cookie", cookie_header(kPendingCookie, "", acs_path(*sp), 0, "None")}, {"content-type", "text/html; charset=utf-8"}},
               "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Sign-in failed</title><link rel=\"stylesheet\" href=\"/styles.css\"></head><body><h1>Sign-in failed</h1><p class=\"problem\">" +
                   html_escape(ex.what()) + "</p><p><a href=\"/\">Start again</a></p></body></html>");
     }
@@ -930,7 +934,7 @@ void handle(int fd, const Request& request) {
   if (request.path == "/signals/verify" && request.method == "POST") {
     auto cookies = cookies_of(request);
     Held current;
-    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+    if (!current_session(cookies.count(kSessionCookie) ? cookies[kSessionCookie] : "", &current)) {
       respond(fd, 303, "See Other", {{"location", "/"}, {"cache-control", "no-store"}}, "");
       return;
     }
@@ -953,14 +957,14 @@ void handle(int fd, const Request& request) {
   }
   if (request.path == "/logout" && request.method == "POST") {
     auto cookies = cookies_of(request);
-    std::string sid = cookies.count("sid") ? cookies["sid"] : "";
+    std::string sid = cookies.count(kSessionCookie) ? cookies[kSessionCookie] : "";
     if (!sid.empty()) {
       iya::saml::SignalsReceiver* signals = receiver();
       std::lock_guard<std::mutex> lock(g_sessions_mu);
       g_sessions.erase(sid);
       if (signals) signals->untrack(sid);
     }
-    respond(fd, 303, "See Other", {{"set-cookie", cookie_header("sid", "", "/", 0, "Lax")}, {"location", "/"}}, "");
+    respond(fd, 303, "See Other", {{"set-cookie", cookie_header(kSessionCookie, "", "/", 0, "Lax")}, {"location", "/"}}, "");
     return;
   }
   std::string protected_type;
@@ -980,7 +984,7 @@ void handle(int fd, const Request& request) {
   }
   if (is_protected) {
     auto cookies = cookies_of(request);
-    std::string sid = cookies.count("sid") ? cookies["sid"] : "";
+    std::string sid = cookies.count(kSessionCookie) ? cookies[kSessionCookie] : "";
     Held current;
     // A missing session is 401 before the service provider is loaded, so an empty configuration still says sign in.
     if (!current_session(sid, &current)) {
@@ -1039,7 +1043,7 @@ void handle(int fd, const Request& request) {
   if (request.path == "/pep-status" && request.method == "GET") {
     auto cookies = cookies_of(request);
     Held current;
-    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+    if (!current_session(cookies.count(kSessionCookie) ? cookies[kSessionCookie] : "", &current)) {
       respond(fd, 401, "Unauthorized", {{"content-type", "application/json"}, {"cache-control", "no-store"}}, "{\"signedIn\": false}");
       return;
     }
@@ -1054,7 +1058,7 @@ void handle(int fd, const Request& request) {
   if (request.path == "/pep-status.html" && request.method == "GET") {
     auto cookies = cookies_of(request);
     Held current;
-    if (!current_session(cookies.count("sid") ? cookies["sid"] : "", &current)) {
+    if (!current_session(cookies.count(kSessionCookie) ? cookies[kSessionCookie] : "", &current)) {
       respond(fd, 401, "Unauthorized", {{"content-type", "text/plain; charset=utf-8"}}, "Sign in first");
       return;
     }
@@ -1172,7 +1176,7 @@ std::string FlowSeed(const std::string& username) {
     g_sessions[sid] = Held{login, until};
   }
   g_receiver->track(sid, login, until);
-  return "sid=" + sid;
+  return std::string(kSessionCookie) + "=" + sid;
 }
 
 iya_demo_flow::Answer FlowCall(const std::string& method, const std::string& target, const std::string& cookie) {
