@@ -2988,12 +2988,12 @@ static int test_live_status(void) {
   }
   char sid[256] = "";
   if (!rc) {
-    set_cookie_value(reply, "sid", sid, sizeof sid);
+    set_cookie_value(reply, "saml2_sp_c_sid", sid, sizeof sid);
     if (!sid[0]) rc = fail("no sid cookie");
   }
   if (!rc) {
     char cookie[320];
-    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+    snprintf(cookie, sizeof cookie, "Cookie: saml2_sp_c_sid=%s\r\n", sid);
     char* after = demo_request(port, "GET", "/live-status", cookie, "");
     const char* body = response_body(after);
     if (!contains(body, "\"signedIn\":true") || !contains(body, "\"subject\":\"alice-1234\"")) rc = fail(body);
@@ -3078,12 +3078,12 @@ static int test_protected_pages(void) {
   }
   char sid[256] = "";
   if (!rc) {
-    set_cookie_value(reply, "sid", sid, sizeof sid);
+    set_cookie_value(reply, "saml2_sp_c_sid", sid, sizeof sid);
     if (!sid[0]) rc = fail("no sid cookie");
   }
   if (!rc) {
     char cookie[320];
-    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+    snprintf(cookie, sizeof cookie, "Cookie: saml2_sp_c_sid=%s\r\n", sid);
     for (int i = 0; !rc && i < 2; i++) {
       char* out = demo_request(port, "GET", pages[i], cookie, "");
       if (!out || strncmp(out, "HTTP/1.1 403", 12) != 0) rc = fail(out ? out : pages[i]);
@@ -3314,7 +3314,7 @@ static void demo_sign_in(int port, const char* name_id, const char* person, char
   char* form = malloc(room);
   snprintf(form, room, "SAMLResponse=%s", escaped);
   char* reply = demo_request(port, "POST", "/saml/acs", "Content-Type: application/x-www-form-urlencoded\r\n", form);
-  if (reply && strncmp(reply, "HTTP/1.1 303", 12) == 0) set_cookie_value(reply, "sid", sid, cap);
+  if (reply && strncmp(reply, "HTTP/1.1 303", 12) == 0) set_cookie_value(reply, "saml2_sp_c_sid", sid, cap);
   free(reply);
   free(form);
   free(escaped);
@@ -3325,7 +3325,7 @@ static void demo_sign_in(int port, const char* name_id, const char* person, char
 /* The /live-status body for sid ("" for none); the caller frees it. */
 static char* demo_status(int port, const char* sid) {
   char cookie[320] = "";
-  if (sid && sid[0]) snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", sid);
+  if (sid && sid[0]) snprintf(cookie, sizeof cookie, "Cookie: saml2_sp_c_sid=%s\r\n", sid);
   char* out = demo_request(port, "GET", "/live-status", cookie, "");
   char* body = dup_str(response_body(out));
   free(out);
@@ -3412,7 +3412,7 @@ static int test_concurrent_demo_users(void) {
   }
   if (!rc) {
     char cookie[320];
-    snprintf(cookie, sizeof cookie, "Cookie: sid=%s\r\n", users[0].sid);
+    snprintf(cookie, sizeof cookie, "Cookie: saml2_sp_c_sid=%s\r\n", users[0].sid);
     char* out = demo_request(demo.port, "POST", "/logout", cookie, "");
     if (!out || strncmp(out, "HTTP/1.1 303", 12) != 0) rc = fail(out ? out : "logout");
     free(out);
