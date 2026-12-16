@@ -26,4 +26,4 @@ jobs:
         env:
           SHA: ${{ github.event.pull_request.head.sha }}
         run: |
-          python3 .github/scripts/release_decision.py decide cmake - "$SHA" src include CMakeLists.txt cmake conanfile.py
+          python3 .github/scripts/release_decision.py decide cmake - "$SHA" src include CMakeLists.txt cmake conanfile.py ':(exclude)src/demo_main.cpp'
