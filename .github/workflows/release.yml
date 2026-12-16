@@ -71,7 +71,7 @@ jobs:
         env:
           SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
-          python3 .github/scripts/release_decision.py decide cmake - "$SHA" src include CMakeLists.txt cmake conanfile.py
+          python3 .github/scripts/release_decision.py decide cmake - "$SHA" src include CMakeLists.txt cmake conanfile.py ':(exclude)src/demo_main.cpp'
 
       # Publishing and this step are one release: the tag it creates is the
       # baseline the next decision compares with.
