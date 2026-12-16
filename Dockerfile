@@ -23,6 +23,8 @@ ARG TSAN=auto
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
  && rm -rf /var/lib/apt/lists/*
 RUN ctest --test-dir build --output-on-failure
+# The install script's Iya-Transaction-ID handling, against a stubbed HTTP layer.
+RUN cd scripts && python3 -m unittest -v test_admin_transactions
 # The same suite built with ThreadSanitizer, the concurrency_* tests among it.
 RUN cmake -S . -B build-tsan -DCMAKE_BUILD_TYPE=Debug \
       "-DCMAKE_C_FLAGS=-fsanitize=thread -g -O1" "-DCMAKE_CXX_FLAGS=-fsanitize=thread -g -O1" \
