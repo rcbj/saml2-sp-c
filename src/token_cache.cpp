@@ -181,28 +181,62 @@ std::string Random(size_t n) {
   return out;
 }
 
+namespace {
+
+// The algorithms are fetched once, when first used, and kept for the life of
+// the process: a fetch per call goes through OpenSSL's method store every
+// time, and a fetched algorithm (and an HMAC context holding its digest,
+// duplicated per call) is safe to use from every thread at once.
+struct Algorithms {
+  EVP_MD *sha256 = nullptr;
+  EVP_CIPHER *aes_gcm = nullptr;
+  EVP_MAC *hmac = nullptr;
+  EVP_MAC_CTX *hmac_sha256 = nullptr;
+  Algorithms() {
+    sha256 = EVP_MD_fetch(nullptr, "SHA256", nullptr);
+    aes_gcm = EVP_CIPHER_fetch(nullptr, "AES-256-GCM", nullptr);
+    hmac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
+    hmac_sha256 = hmac ? EVP_MAC_CTX_new(hmac) : nullptr;
+    char digest[] = "SHA256";
+    OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+                           OSSL_PARAM_construct_end()};
+    if (hmac_sha256 && EVP_MAC_CTX_set_params(hmac_sha256, params) != 1) {
+      EVP_MAC_CTX_free(hmac_sha256);
+      hmac_sha256 = nullptr;
+    }
+  }
+  Algorithms(const Algorithms &) = delete;
+  Algorithms &operator=(const Algorithms &) = delete;
+};
+
+const Algorithms &Algs() {
+  // Never freed: OpenSSL may already be cleaning up at exit.
+  static const Algorithms *const algorithms = new Algorithms();
+  return *algorithms;
+}
+
+}  // namespace
+
 std::string Sha256(const std::string &message) {
   unsigned char sum[EVP_MAX_MD_SIZE];
   unsigned int n = 0;
-  if (EVP_Digest(message.data(), message.size(), sum, &n, EVP_sha256(), nullptr) != 1)
+  if (!Algs().sha256 || EVP_Digest(message.data(), message.size(), sum, &n, Algs().sha256, nullptr) != 1)
     throw std::runtime_error("the token cache could not hash a slot key");
   return std::string(reinterpret_cast<char *>(sum), n);
 }
 
 std::string HmacSha256(const SecretKey &key, const std::string &message) {
-  EVP_MAC *mac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-  EVP_MAC_CTX *ctx = mac ? EVP_MAC_CTX_new(mac) : nullptr;
-  char digest[] = "SHA256";
-  OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0), OSSL_PARAM_construct_end()};
+  EVP_MAC_CTX *ctx = Algs().hmac_sha256 ? EVP_MAC_CTX_dup(Algs().hmac_sha256) : nullptr;
   unsigned char out[EVP_MAX_MD_SIZE];
   size_t n = 0;
-  bool ok = ctx && EVP_MAC_init(ctx, key.data(), key.size(), params) == 1 &&
+  bool ok = ctx && EVP_MAC_init(ctx, key.data(), key.size(), nullptr) == 1 &&
             EVP_MAC_update(ctx, reinterpret_cast<const unsigned char *>(message.data()), message.size()) == 1 &&
             EVP_MAC_final(ctx, out, &n, sizeof out) == 1;
   EVP_MAC_CTX_free(ctx);
-  EVP_MAC_free(mac);
   if (!ok) throw std::runtime_error("the token cache could not compute a slot key");
-  return std::string(reinterpret_cast<char *>(out), n);
+  std::string sum(reinterpret_cast<char *>(out), n);
+  OPENSSL_cleanse(out, sizeof out);
+  return sum;
 }
 
 std::string B64Url(const std::string &bytes) {
@@ -279,7 +313,7 @@ std::string Seal(const SecretKey &key, const std::string &kid, const std::string
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   int len = 0;
   int total = 0;
-  bool ok = ctx && EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+  bool ok = ctx && Algs().aes_gcm && EVP_EncryptInit_ex(ctx, Algs().aes_gcm, nullptr, nullptr, nullptr) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kNonceBytes), nullptr) == 1 &&
             EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(),
                                reinterpret_cast<const unsigned char *>(nonce.data())) == 1 &&
@@ -317,7 +351,7 @@ bool Open(const SecretKey &key, const std::string &ns, const std::string &slot, 
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   int len = 0;
   int total = 0;
-  bool ok = ctx && EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+  bool ok = ctx && Algs().aes_gcm && EVP_DecryptInit_ex(ctx, Algs().aes_gcm, nullptr, nullptr, nullptr) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kNonceBytes), nullptr) == 1 &&
             EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(),
                                reinterpret_cast<const unsigned char *>(env.nonce.data())) == 1 &&
