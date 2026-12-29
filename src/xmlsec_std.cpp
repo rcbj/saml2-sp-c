@@ -100,7 +100,7 @@ bool allow(xmlSecPtrListPtr list, const std::vector<std::string>& uris) {
     xmlSecTransformId id = transform_named(uri);
     if (id == xmlSecTransformIdUnknown) return false;
     if (xmlSecTransformIdListFind(list, id) == 1) continue;
-    if (xmlSecPtrListAdd(list, reinterpret_cast<void*>(const_cast<xmlSecTransformKlass*>(id))) < 0) return false;
+    if (xmlSecPtrListAdd(list, const_cast<void*>(static_cast<const void*>(id))) < 0) return false;
   }
   return true;
 }
