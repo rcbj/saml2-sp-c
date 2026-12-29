@@ -33,7 +33,9 @@ LIBJWT_VERSION=3.8.0
 LIBJWT_SHA256=47997a95451017efc17fe7ae1b348fc1afda125eb228bbb6d1c2ee8248ec8c28
 XMLSEC_VERSION=1.3.14
 XMLSEC_SHA256=ba4c9c1271ba746582a5b823bdaca31d423a4200489fc452acfd52f3d5073612
-JOBS="${JOBS:-$(nproc 2>/dev/null || echo 2)}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
+# sha256sum on Linux, shasum on macOS; both read the same check line.
+if command -v sha256sum >/dev/null 2>&1; then SHA256SUM="sha256sum"; else SHA256SUM="shasum -a 256"; fi
 OPENSSL_CMAKE=""
 OPENSSL_CONFIGURE="--with-openssl"
 if [ -n "${OPENSSL_PREFIX:-}" ]; then
@@ -47,9 +49,9 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 cd "$WORK"
 curl -fsSLo libjwt.tar.xz "https://github.com/benmcollins/libjwt/releases/download/v${LIBJWT_VERSION}/libjwt-${LIBJWT_VERSION}.tar.xz"
-echo "${LIBJWT_SHA256}  libjwt.tar.xz" | sha256sum -c -
+echo "${LIBJWT_SHA256}  libjwt.tar.xz" | $SHA256SUM -c -
 curl -fsSLo xmlsec.tar.gz "https://github.com/lsh123/xmlsec/releases/download/${XMLSEC_VERSION}/xmlsec1-${XMLSEC_VERSION}.tar.gz"
-echo "${XMLSEC_SHA256}  xmlsec.tar.gz" | sha256sum -c -
+echo "${XMLSEC_SHA256}  xmlsec.tar.gz" | $SHA256SUM -c -
 mkdir libjwt xmlsec
 tar -xJf libjwt.tar.xz -C libjwt --strip-components=1
 tar -xzf xmlsec.tar.gz -C xmlsec --strip-components=1
