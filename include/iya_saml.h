@@ -156,7 +156,9 @@ int iya_saml_receiver_sessions_for_person(const iya_saml_receiver* receiver, con
    prctl(PR_SET_DUMPABLE, 0), IYA_SAML_HARDEN_NO_CORE_FILES is
    setrlimit(RLIMIT_CORE, 0), IYA_SAML_HARDEN_LOCK_KEYS holds every cache key
    made afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only); 0, or -1 naming a step that failed (the
-   others apply). The library never calls it. */
+   others apply). The library never calls it.
+   Call it before starting any thread: setting up the secure heap is not
+   safe while other threads use OpenSSL. */
 void iya_saml_receiver_end_on(iya_saml_receiver* receiver, const char* event_type, int ends);
 void iya_saml_receiver_set_session_lifetimes(iya_saml_receiver* receiver, long idle_timeout_sec,
                                              long absolute_lifetime_sec);

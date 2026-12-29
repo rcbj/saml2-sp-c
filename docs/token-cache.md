@@ -44,7 +44,7 @@ After an upgrade nothing persists to change: both caches live only in memory and
 |---|---|
 | `kHardenNoDumps` (`IYA_SAML_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user. Linux only; elsewhere it reports "not supported on this platform" |
 | `kHardenNoCoreFiles` (`IYA_SAML_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
-| `kHardenLockKeys` (`IYA_SAML_HARDEN_LOCK_KEYS`) | makes OpenSSL's secure heap (`CRYPTO_secure_malloc_init`, 64 KiB) unless the application already has: one arena with guard pages, locked into memory and on Linux excluded from core dumps (`MADV_DONTDUMP`); every cache key made afterwards is held there |
+| `kHardenLockKeys` (`IYA_SAML_HARDEN_LOCK_KEYS`) | makes OpenSSL's secure heap (`CRYPTO_secure_malloc_init`, 64 KiB) unless the application already has: one arena with guard pages, locked into memory and on Linux excluded from core dumps (`MADV_DONTDUMP`); every cache key made afterwards is held there . If the arena fills up, later keys go in ordinary memory and a warning is printed once. **Call it before starting any thread**: setting up the secure heap is not safe while other threads use OpenSSL |
 
 A step that fails is reported (`Failure("config")`, or `-1` with `err` set) and the others still apply.
 

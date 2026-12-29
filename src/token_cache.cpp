@@ -15,6 +15,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <vector>
@@ -171,6 +172,12 @@ void SecretKey::Assign(const unsigned char *p, size_t n) {
   void *at = OPENSSL_secure_malloc(n);
   if (!at) at = OPENSSL_malloc(n);
   if (!at) throw std::bad_alloc();
+  // kLockKeys was asked for, and this key did not fit in the arena: said
+  // once, so an operator knows keys are no longer all locked.
+  static std::atomic<bool> warned{false};
+  if (CRYPTO_secure_malloc_initialized() && !CRYPTO_secure_allocated(at) && !warned.exchange(true))
+    std::fprintf(stderr, "token cache: warning: the OpenSSL secure heap is full; cache keys made from now on are "
+                         "in ordinary memory\n");
   p_ = static_cast<unsigned char *>(at);
   n_ = n;
   std::memcpy(p_, p, n);

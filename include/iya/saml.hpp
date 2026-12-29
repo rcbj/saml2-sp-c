@@ -141,8 +141,10 @@ std::ostream& operator<<(std::ostream& out, const KeyPair& pair);
 // Opt-in process hardening (docs/token-cache.md); the library never calls it.
 // kHardenNoDumps is prctl(PR_SET_DUMPABLE, 0), kHardenNoCoreFiles is
 // setrlimit(RLIMIT_CORE, 0), kHardenLockKeys holds every cache key made
-// afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only). Throws Failure("config") naming a step that
-// failed; the others still apply.
+// afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only).
+// Throws Failure("config") naming a step that
+// failed; the others still apply. Call it before starting any thread:
+// setting up the secure heap is not safe while other threads use OpenSSL.
 enum HardenFlags : unsigned { kHardenNoDumps = 1, kHardenNoCoreFiles = 2, kHardenLockKeys = 4, kHardenAll = 7 };
 void harden_process(unsigned flags = kHardenAll);
 

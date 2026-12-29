@@ -38,6 +38,8 @@ enum : unsigned {
 };
 // "" when every step asked for took effect, otherwise what failed (a step
 // this platform has not got says "not supported on this platform").
+// kLockKeys sets up OpenSSL's secure heap, which is not safe to do while
+// other threads use OpenSSL: call Harden before starting any thread.
 std::string Harden(unsigned flags);
 bool LockingKeys();
 
