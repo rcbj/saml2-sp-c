@@ -130,67 +130,6 @@ void check_decryption_key(EVP_PKEY* key) {
   }
 }
 
-std::string decrypt_content(const Cipher& cipher, const std::string& key, const std::string& blob) {
-  if (key.size() != cipher.key_len) fail();
-  Owned<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (!ctx) fail();
-  const auto* raw = reinterpret_cast<const unsigned char*>(blob.data());
-  const auto* k = reinterpret_cast<const unsigned char*>(key.data());
-  std::string out;
-  if (cipher.gcm) {
-    if (blob.size() < 28) fail();
-    const EVP_CIPHER* c = cipher.key_len == 16 ? EVP_aes_128_gcm() : cipher.key_len == 24 ? EVP_aes_192_gcm() : EVP_aes_256_gcm();
-    size_t n = blob.size() - 28;
-    out.resize(n + 16);
-    int len = 0;
-    int fin = 0;
-    std::string tag = blob.substr(blob.size() - 16);
-    if (EVP_DecryptInit_ex(ctx.get(), c, nullptr, nullptr, nullptr) != 1 ||
-        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) != 1 ||
-        EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, k, raw) != 1 ||
-        EVP_DecryptUpdate(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]), &len, raw + 12, static_cast<int>(n)) != 1 ||
-        EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16, &tag[0]) != 1 ||
-        EVP_DecryptFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]) + len, &fin) != 1)
-      fail();
-    out.resize(static_cast<size_t>(len + fin));
-    return out;
-  }
-  // CBC: XML Encryption padding (section 5.2): the last octet is the padding length.
-  if (blob.size() < 32 || blob.size() % 16) fail();
-  const EVP_CIPHER* c = cipher.key_len == 16 ? EVP_aes_128_cbc() : cipher.key_len == 24 ? EVP_aes_192_cbc() : EVP_aes_256_cbc();
-  size_t n = blob.size() - 16;
-  out.resize(n + 16);
-  int len = 0;
-  int fin = 0;
-  if (EVP_DecryptInit_ex(ctx.get(), c, nullptr, k, raw) != 1 || EVP_CIPHER_CTX_set_padding(ctx.get(), 0) != 1 ||
-      EVP_DecryptUpdate(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]), &len, raw + 16, static_cast<int>(n)) != 1 ||
-      EVP_DecryptFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]) + len, &fin) != 1)
-    fail();
-  out.resize(static_cast<size_t>(len + fin));
-  unsigned pad = static_cast<unsigned char>(out.back());
-  if (pad < 1 || pad > 16 || pad > out.size()) fail();
-  out.resize(out.size() - pad);
-  return out;
-}
-
-std::string rsa_oaep_unwrap(EVP_PKEY* key, const std::string& blob, const EVP_MD* md, const EVP_MD* mgf, size_t want_len) {
-  std::string fallback(want_len, '\0');
-  if (RAND_bytes(reinterpret_cast<unsigned char*>(&fallback[0]), static_cast<int>(want_len)) != 1) fail();
-  if (key_kind(key) != "RSA") return fallback;
-  Owned<EVP_PKEY_CTX> ctx(EVP_PKEY_CTX_new_from_pkey(nullptr, key, nullptr));
-  size_t out_len = 0;
-  const auto* in = reinterpret_cast<const unsigned char*>(blob.data());
-  if (!ctx || EVP_PKEY_decrypt_init(ctx.get()) != 1 || EVP_PKEY_CTX_set_rsa_padding(ctx.get(), RSA_PKCS1_OAEP_PADDING) != 1 ||
-      EVP_PKEY_CTX_set_rsa_oaep_md(ctx.get(), md) != 1 || EVP_PKEY_CTX_set_rsa_mgf1_md(ctx.get(), mgf) != 1 ||
-      EVP_PKEY_decrypt(ctx.get(), nullptr, &out_len, in, blob.size()) != 1)
-    return fallback;
-  std::string out(out_len, '\0');
-  if (EVP_PKEY_decrypt(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]), &out_len, in, blob.size()) != 1) return fallback;
-  out.resize(out_len);
-  if (out.size() != want_len) return fallback;
-  return out;
-}
-
 std::string mlkem_content_key(EVP_PKEY* key, const std::string& kem_uri, const std::string& ciphertext, const std::string& info,
                               const std::string& prf_uri, size_t key_len) {
   const char* name = mlkem_name(kem_uri);
@@ -226,8 +165,8 @@ std::string mlkem_content_key(EVP_PKEY* key, const std::string& kem_uri, const s
   return out;
 }
 
-std::string ecdh_es_kek(EVP_PKEY* key, const std::string& curve_oid, const std::string& point, const std::string& algorithm_id_hex,
-                        const std::string& party_u_hex, const std::string& party_v_hex, const std::string& digest_uri, size_t kek_len) {
+void check_ecdh_es(EVP_PKEY* key, const std::string& curve_oid, const std::string& point, const std::string& algorithm_id_hex,
+                   const std::string& party_u_hex, const std::string& party_v_hex, const std::string& digest_uri) {
   const char* group = nullptr;
   if (curve_oid == "1.2.840.10045.3.1.7") group = "prime256v1";
   else if (curve_oid == "1.3.132.0.34") group = "secp384r1";
@@ -235,9 +174,12 @@ std::string ecdh_es_kek(EVP_PKEY* key, const std::string& curve_oid, const std::
   else throw Error("the originator key's curve " + (curve_oid.empty() ? std::string("(none)") : curve_oid) + " is not P-256, P-384 or P-521");
   if (key_kind(key) != "EC") throw Error("the key is agreed with ECDH-ES, and this service provider's decryption key is not EC");
   if (ec_group(key) != group) throw Error("the originator key is on another curve than this service provider's decryption key");
-  const EVP_MD* md = digest_by_uri(digest_uri);
-  if (!md) throw Error("the ConcatKDF digest " + (digest_uri.empty() ? std::string("(none)") : digest_uri) + " is not SHA-256/384/512");
-  std::string other = bit_string(algorithm_id_hex) + bit_string(party_u_hex) + bit_string(party_v_hex);
+  if (!digest_by_uri(digest_uri))
+    throw Error("the ConcatKDF digest " + (digest_uri.empty() ? std::string("(none)") : digest_uri) + " is not SHA-256/384/512");
+  bit_string(algorithm_id_hex);
+  bit_string(party_u_hex);
+  bit_string(party_v_hex);
+  // The originator's point must be on the curve before xmlsec1 agrees a key with it.
   OSSL_PARAM pparams[] = {OSSL_PARAM_construct_utf8_string(OSSL_PKEY_PARAM_GROUP_NAME, const_cast<char*>(group), 0),
                           OSSL_PARAM_construct_octet_string(OSSL_PKEY_PARAM_PUB_KEY, const_cast<char*>(point.data()), point.size()),
                           OSSL_PARAM_construct_end()};
@@ -248,49 +190,6 @@ std::string ecdh_es_kek(EVP_PKEY* key, const std::string& curve_oid, const std::
   Owned<EVP_PKEY> peer(peer_raw);
   Owned<EVP_PKEY_CTX> check(EVP_PKEY_CTX_new_from_pkey(nullptr, peer.get(), nullptr));
   if (!check || EVP_PKEY_public_check(check.get()) != 1) fail();
-  Owned<EVP_PKEY_CTX> dctx(EVP_PKEY_CTX_new_from_pkey(nullptr, key, nullptr));
-  size_t z_len = 0;
-  if (!dctx || EVP_PKEY_derive_init(dctx.get()) != 1 || EVP_PKEY_derive_set_peer(dctx.get(), peer.get()) != 1 ||
-      EVP_PKEY_derive(dctx.get(), nullptr, &z_len) != 1)
-    fail();
-  std::string z(z_len, '\0');
-  if (EVP_PKEY_derive(dctx.get(), reinterpret_cast<unsigned char*>(&z[0]), &z_len) != 1) fail();
-  std::string out;
-  unsigned char sum[EVP_MAX_MD_SIZE];
-  for (uint32_t counter = 1; out.size() < kek_len; counter++) {
-    unsigned char c[4] = {static_cast<unsigned char>(counter >> 24), static_cast<unsigned char>(counter >> 16),
-                          static_cast<unsigned char>(counter >> 8), static_cast<unsigned char>(counter)};
-    unsigned int n = 0;
-    EVP_MD_CTX* h = EVP_MD_CTX_new();
-    bool ok = h && EVP_DigestInit_ex(h, md, nullptr) == 1 && EVP_DigestUpdate(h, c, 4) == 1 &&
-              EVP_DigestUpdate(h, z.data(), z.size()) == 1 && EVP_DigestUpdate(h, other.data(), other.size()) == 1 &&
-              EVP_DigestFinal_ex(h, sum, &n) == 1;
-    EVP_MD_CTX_free(h);
-    if (!ok) fail();
-    out.append(reinterpret_cast<char*>(sum), n);
-  }
-  OPENSSL_cleanse(&z[0], z.size());
-  out.resize(kek_len);
-  return out;
-}
-
-std::string aes_kw_unwrap(const std::string& kek, const std::string& wrapped) {
-  if (wrapped.size() < 24 || wrapped.size() % 8) fail();
-  const EVP_CIPHER* c = kek.size() == 16 ? EVP_aes_128_wrap() : kek.size() == 24 ? EVP_aes_192_wrap() : kek.size() == 32 ? EVP_aes_256_wrap() : nullptr;
-  if (!c) fail();
-  Owned<EVP_CIPHER_CTX> ctx(EVP_CIPHER_CTX_new());
-  if (!ctx) fail();
-  EVP_CIPHER_CTX_set_flags(ctx.get(), EVP_CIPHER_CTX_FLAG_WRAP_ALLOW);
-  std::string out(wrapped.size(), '\0');
-  int len = 0;
-  int fin = 0;
-  if (EVP_DecryptInit_ex(ctx.get(), c, nullptr, reinterpret_cast<const unsigned char*>(kek.data()), nullptr) != 1 ||
-      EVP_DecryptUpdate(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]), &len, reinterpret_cast<const unsigned char*>(wrapped.data()),
-                        static_cast<int>(wrapped.size())) != 1 ||
-      EVP_DecryptFinal_ex(ctx.get(), reinterpret_cast<unsigned char*>(&out[0]) + len, &fin) != 1)
-    fail();
-  out.resize(static_cast<size_t>(len + fin));
-  return out;
 }
 
 }  // namespace iya::saml::xmlenc

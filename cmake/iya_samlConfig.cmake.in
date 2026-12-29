@@ -7,6 +7,10 @@ find_dependency(OpenSSL 3.5)
 find_dependency(Threads)
 find_dependency(LibXml2)
 find_dependency(ZLIB)
+# libjwt and xmlsec1 (a static library carries them as link dependencies).
+find_dependency(PkgConfig)
+pkg_check_modules(IYA_LIBJWT REQUIRED IMPORTED_TARGET libjwt>=3.8.0)
+pkg_check_modules(IYA_XMLSEC REQUIRED IMPORTED_TARGET xmlsec1-openssl>=1.3.14)
 # The embedded PEP, when the library was built with it (IYA_SAML_PEP).
 set(IYA_SAML_PEP @IYA_SAML_PEP@)
 if(IYA_SAML_PEP)

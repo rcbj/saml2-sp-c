@@ -776,7 +776,7 @@ std::string Signer::default_xml_method() const {
   return methods.front();
 }
 
-std::vector<unsigned char> Signer::sign_xml(const std::string& method_uri, const void* data, size_t len) const {
+void Signer::check_xml_method(const std::string& method_uri) const {
   bool listed = false;
   for (const auto& m : xml_methods())
     if (m == method_uri) listed = true;
@@ -785,6 +785,10 @@ std::vector<unsigned char> Signer::sign_xml(const std::string& method_uri, const
                        (state_->akp_alg.empty() ? "" : " " + state_->akp_alg);
     throw KeyError("a " + have + " key cannot sign " + method_uri);
   }
+}
+
+std::vector<unsigned char> Signer::sign_xml(const std::string& method_uri, const void* data, size_t len) const {
+  check_xml_method(method_uri);
   const auto* in = static_cast<const unsigned char*>(data);
   if (state_->kty == "RSA") {
     const EVP_MD* md = method_uri == kXmlRsaSha384 ? EVP_sha384() : method_uri == kXmlRsaSha512 ? EVP_sha512() : EVP_sha256();
