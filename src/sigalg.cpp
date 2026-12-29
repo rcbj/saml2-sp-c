@@ -467,6 +467,7 @@ bool jwk_applies(const std::string& alg, const std::string& kid, const Jwk& key)
 bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signing_input, const unsigned char* sig,
                 size_t sig_len) {
   if (!jwk_applies(alg, "", key) || sig == nullptr) return false;
+  jose_std::init();
   // The provider is the algorithm table's (src/crypto_table.cpp). The checks
   // above, and the caller's (the key from the JWKS by kid, the refusals), are
   // the same for both.

@@ -15,6 +15,12 @@
 
 namespace iya::saml::jose_std {
 
+// Fills OpenSSL's method caches and runs libjwt's first use of each kind of
+// key, once per process (std::call_once). Every verification calls it first,
+// whichever provider its row names, so no thread is the first to fill them
+// while another reads.
+void init();
+
 // True when sig is alg's signature of signing_input (the protected header and
 // payload, as received) under key. libjwt is given the token, an allow-list of
 // exactly alg, and that one key; its claim checks are off, since the caller

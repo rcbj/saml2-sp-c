@@ -3,6 +3,8 @@
 
 #include "xmlsec_std.hpp"
 
+#include "jose_std.hpp"
+
 #include <xmlsec/xmlsec.h>
 #include <xmlsec/base64.h>
 #include <xmlsec/errors.h>
@@ -39,6 +41,9 @@ std::string g_init_error;
 void quiet(const char*, int, const char*, const char*, const char*, int, const char*) {}
 
 void start() {
+  // OpenSSL's caches first, so that no xmlsec1 call is the first to fill one
+  // (src/jose_std.cpp).
+  jose_std::init();
   xmlInitParser();
   if (xmlSecInit() < 0) {
     g_init_error = "xmlsec1 could not be initialised";
