@@ -63,6 +63,8 @@ add_library(iya_saml
   src/protocol.cpp
   src/provider.cpp
   src/ssf.cpp
+  src/token_cache.cpp
+  src/token_safety.cpp
   src/pep.cpp
   src/c_api.cpp)
 add_library(iya::saml ALIAS iya_saml)
@@ -162,6 +164,7 @@ set(SAML_CASES
   TestReadsComplexIssSubAndEmailSubjects
   TestNamesAllEightCaepAndFourteenRiscEventTypes
   TestSharedSignals
+  TestSessionIndexOptions
   TestRefusesATransmitterWithoutPollDelivery
   TestStopWaitsForAnInFlightPoll
   TestConfigureScriptSignals
@@ -194,7 +197,13 @@ set(CONCURRENCY_CASES
   concurrency_ssf_stop_during_start
   concurrency_ssf_poll_versus_stop
   concurrency_ssf_revoked_one_person
-  concurrency_session_index)
+  concurrency_session_index
+  tc_envelope
+  tc_replay_cache
+  tc_index_lifetimes
+  tc_redaction
+  tc_hardening
+  tc_concurrency_sealed_index)
 foreach(name ${CONCURRENCY_CASES})
   add_test(NAME ${name} COMMAND concurrency_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)

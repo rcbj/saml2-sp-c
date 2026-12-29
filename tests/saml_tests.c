@@ -2251,6 +2251,47 @@ static void* poll_thread(void* arg) {
   return NULL;
 }
 
+/* The receiver's session index (docs/token-cache.md): by default a
+   credential-change ends nothing; iya_saml_receiver_end_on opts it in; a
+   session past its idle timeout is not found. */
+static int test_index_options(void) {
+  Tx* tx = start_tx();
+  Seen seen;
+  memset(&seen, 0, sizeof seen);
+  pthread_mutex_init(&seen.mu, NULL);
+  iya_saml_error err;
+  memset(&err, 0, sizeof err);
+  iya_saml_receiver* receiver = iya_saml_receiver_new(tx->url, 60000, on_end, &seen, on_log, &seen, &err);
+  if (!receiver) {
+    stop_tx(tx);
+    return fail_err("receiver", &err);
+  }
+  int rc = 0;
+  iya_saml_receiver_end_on(receiver, iya_saml_event_uri("credential_change"), 1);
+  if (iya_saml_receiver_start(receiver, &err) != 0) rc = fail_err("start", &err);
+  iya_saml_receiver_stop(receiver);
+  track(receiver, "L-d1", "dora", "IDP-D1");
+  track(receiver, "L-e1", "eve", "IDP-E1");
+  char sub[256];
+  snprintf(sub, sizeof sub, "{\"format\":\"iss_sub\",\"iss\":\"%s\",\"sub\":\"urn:uuid:dora\"}", tx->url);
+  free(put_set(tx, iya_saml_event_uri("credential_change"), sub, "\"credential_type\":\"password\",\"change_type\":\"update\"", NULL, "", ""));
+  if (!rc && iya_saml_receiver_poll(receiver, NULL, &err) != 0) rc = fail_err("poll", &err);
+  if (!rc && (seen.ended_n != 1 || strcmp(seen.ended[0], "L-d1") != 0)) rc = fail("credential-change did not end dora's session");
+  char buf[256];
+  if (!rc && (iya_saml_receiver_sessions_for_person(receiver, "urn:uuid:eve", buf, sizeof buf) < 0 || strstr(buf, "L-e1") == NULL))
+    rc = fail("eve's session went");
+  iya_saml_receiver_set_session_lifetimes(receiver, 1, 0);
+  struct timespec pause = {1, 200000000};
+  nanosleep(&pause, NULL);
+  buf[0] = '\0';
+  iya_saml_receiver_sessions_for_person(receiver, "urn:uuid:eve", buf, sizeof buf);
+  if (!rc && strstr(buf, "L-e1") != NULL) rc = fail("an idle session was still found");
+  if (!rc && iya_saml_harden_process(IYA_SAML_HARDEN_NO_CORE_FILES, &err) != 0) rc = fail_err("harden", &err);
+  iya_saml_receiver_free(receiver);
+  stop_tx(tx);
+  return rc;
+}
+
 static int test_shared(void) {
   Tx* tx = start_tx();
   Seen seen;
@@ -3542,6 +3583,7 @@ int main(int argc, char** argv) {
   if (strcmp(name, "TestReadsComplexIssSubAndEmailSubjects") == 0) return test_subjects();
   if (strcmp(name, "TestNamesAllEightCaepAndFourteenRiscEventTypes") == 0) return test_event_names();
   if (strcmp(name, "TestSharedSignals") == 0) return test_shared();
+  if (strcmp(name, "TestSessionIndexOptions") == 0) return test_index_options();
   if (strcmp(name, "TestRefusesATransmitterWithoutPollDelivery") == 0) return test_no_poll_delivery() || test_plain_transmitter();
   if (strcmp(name, "TestStopWaitsForAnInFlightPoll") == 0) return test_stop_waits();
   if (strcmp(name, "TestRefusesPlainHttpMetadataOffLoopbackWithoutConnecting") == 0) return test_plain_metadata();

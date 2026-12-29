@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include "internal.hpp"
+#include "token_cache.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -205,87 +206,189 @@ std::map<std::string, std::string> subject_of(const Json& sub_id, const std::str
   return out;
 }
 
-SessionIndex::SessionIndex(int max_entries) : max_(max_entries > 0 ? max_entries : 100000) {}
+namespace {
 
-void SessionIndex::drop_locked(const std::string& local_id) {
-  sessions_.erase(local_id);
-  std::vector<std::string> next;
-  for (const std::string& id : order_) {
-    if (id != local_id) next.push_back(id);
+const char* const kSessionNs = "saml-session";
+
+std::string record_plain(const SessionRecord& r) {
+  std::string out;
+  for (const std::string* part : {&r.local_id, &r.person, &r.email}) {
+    out += *part;
+    out.push_back('\0');
   }
-  order_ = std::move(next);
-}
-
-void SessionIndex::add(SessionRecord record) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!sessions_.count(record.local_id) && static_cast<int>(sessions_.size()) >= max_) {
-    auto now = unix_ms(std::chrono::system_clock::now());
-    std::vector<std::string> expired;
-    for (const std::string& key : order_) {
-      const SessionRecord& value = sessions_[key];
-      if (value.expires && unix_ms(*value.expires) <= now) expired.push_back(key);
-    }
-    for (const std::string& key : expired) drop_locked(key);
-    while (static_cast<int>(sessions_.size()) >= max_ && !order_.empty()) drop_locked(order_.front());
-  }
-  if (!record.email.empty()) record.email = lower_copy(record.email);
-  if (!sessions_.count(record.local_id)) order_.push_back(record.local_id);
-  sessions_[record.local_id] = std::move(record);
-}
-
-void SessionIndex::remove(const std::string& local_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  drop_locked(local_id);
-}
-
-std::vector<std::string> SessionIndex::find(const std::function<bool(const SessionRecord&)>& match) const {
-  auto now = unix_ms(std::chrono::system_clock::now());
-  std::vector<std::string> out;
-  std::vector<std::string> keep;
-  for (const std::string& key : order_) {
-    auto found = sessions_.find(key);
-    if (found == sessions_.end()) continue;
-    if (found->second.expires && unix_ms(*found->second.expires) <= now) {
-      sessions_.erase(found);
-      continue;
-    }
-    keep.push_back(key);
-    if (match(found->second)) out.push_back(key);
-  }
-  order_ = std::move(keep);
+  out += r.idp_session;
   return out;
 }
 
+bool record_from_plain(const std::string& text, SessionRecord& r) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  for (size_t i = 0; i <= text.size(); i++) {
+    if (i == text.size() || text[i] == '\0') {
+      parts.push_back(text.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (parts.size() != 4) return false;
+  r.local_id = parts[0];
+  r.person = parts[1];
+  r.email = parts[2];
+  r.idp_session = parts[3];
+  return true;
+}
+
+}  // namespace
+
+struct SessionIndex::Impl {
+  struct Held {
+    std::string person;
+    std::string email;
+    std::string idp_session;
+    std::optional<std::chrono::system_clock::time_point> expires;
+    std::int64_t created_ms = 0;
+    std::int64_t last_used_ms = 0;
+    std::string sealed;
+  };
+  mutable std::mutex mu;
+  tokencache::SecretKey key = tokencache::SecretKey::Random();
+  tokencache::SecretKey index_key = tokencache::SecretKey::Random();
+  std::map<std::string, Held> sessions;
+  std::vector<std::string> order;
+  int max = 100000;
+  std::int64_t idle_ms = 86400LL * 1000;
+  std::int64_t absolute_ms = 2592000LL * 1000;
+
+  std::string hash(const char* what, const std::string& value) const {
+    return tokencache::SlotKey(&index_key, what, value);
+  }
+  bool live(const Held& h, std::int64_t now) const {
+    if (h.expires && unix_ms(*h.expires) <= now) return false;
+    if (absolute_ms > 0 && now - h.created_ms >= absolute_ms) return false;
+    if (idle_ms > 0 && now - h.last_used_ms >= idle_ms) return false;
+    return true;
+  }
+  bool open(const std::string& slot, const Held& h, SessionRecord& out) const {
+    std::string plain;
+    bool ok = tokencache::Open(key, kSessionNs, slot, h.sealed, plain) && record_from_plain(plain, out);
+    tokencache::Wipe(plain);
+    if (ok) out.expires = h.expires;
+    return ok;
+  }
+  void drop(const std::string& slot) {
+    sessions.erase(slot);
+    std::vector<std::string> next;
+    for (const std::string& id : order) {
+      if (id != slot) next.push_back(id);
+    }
+    order = std::move(next);
+  }
+  // Every live row a predicate on its hashes takes, as local ids; dead rows go.
+  std::vector<std::string> find(const std::function<bool(const Held&)>& match) {
+    auto now = unix_ms(std::chrono::system_clock::now());
+    std::vector<std::string> out;
+    std::vector<std::string> keep;
+    for (const std::string& slot : order) {
+      auto found = sessions.find(slot);
+      if (found == sessions.end()) continue;
+      if (!live(found->second, now)) {
+        sessions.erase(found);
+        continue;
+      }
+      keep.push_back(slot);
+      SessionRecord record;
+      if (match(found->second) && open(slot, found->second, record)) out.push_back(record.local_id);
+    }
+    order = std::move(keep);
+    return out;
+  }
+};
+
+SessionIndex::SessionIndex(int max_entries) : impl_(std::make_unique<Impl>()) {
+  impl_->max = max_entries > 0 ? max_entries : 100000;
+}
+
+SessionIndex::~SessionIndex() = default;
+
+void SessionIndex::set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime) {
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->idle_ms = idle_timeout.count() > 0 ? static_cast<std::int64_t>(idle_timeout.count()) * 1000 : 0;
+  impl_->absolute_ms = absolute_lifetime.count() > 0 ? static_cast<std::int64_t>(absolute_lifetime.count()) * 1000 : 0;
+}
+
+void SessionIndex::add(SessionRecord record) {
+  if (!record.email.empty()) record.email = lower_copy(record.email);
+  Impl& in = *impl_;
+  std::string slot = in.hash("saml-session-id", record.local_id);
+  Impl::Held held;
+  held.person = record.person.empty() ? std::string() : in.hash("saml-person", record.person);
+  held.email = record.email.empty() ? std::string() : in.hash("saml-email", record.email);
+  held.idp_session = record.idp_session.empty() ? std::string() : in.hash("saml-idp-session", record.idp_session);
+  held.expires = record.expires;
+  held.created_ms = unix_ms(std::chrono::system_clock::now());
+  held.last_used_ms = held.created_ms;
+  std::string plain = record_plain(record);
+  held.sealed = tokencache::Seal(in.key, "memory", kSessionNs, slot, plain);
+  tokencache::Wipe(plain);
+  std::lock_guard<std::mutex> lock(in.mu);
+  if (!in.sessions.count(slot) && static_cast<int>(in.sessions.size()) >= in.max) {
+    auto now = held.created_ms;
+    std::vector<std::string> dead;
+    for (const std::string& key : in.order) {
+      auto found = in.sessions.find(key);
+      if (found != in.sessions.end() && !in.live(found->second, now)) dead.push_back(key);
+    }
+    for (const std::string& key : dead) in.drop(key);
+    while (static_cast<int>(in.sessions.size()) >= in.max && !in.order.empty()) in.drop(in.order.front());
+  }
+  if (!in.sessions.count(slot)) in.order.push_back(slot);
+  in.sessions[slot] = std::move(held);
+}
+
+void SessionIndex::remove(const std::string& local_id) {
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->drop(slot);
+}
+
 std::vector<std::string> SessionIndex::by_person(const std::string& person) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.person == person; });
+  std::string want = impl_->hash("saml-person", person);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find([&](const Impl::Held& h) { return !h.person.empty() && tokencache::Same(h.person, want); });
 }
 
 std::vector<std::string> SessionIndex::by_email(const std::string& email) const {
-  std::string wanted = lower_copy(email);
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.email == wanted; });
+  std::string want = impl_->hash("saml-email", lower_copy(email));
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find([&](const Impl::Held& h) { return !h.email.empty() && tokencache::Same(h.email, want); });
 }
 
 std::vector<std::string> SessionIndex::by_idp_session(const std::string& idp_session) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.idp_session == idp_session; });
+  std::string want = impl_->hash("saml-idp-session", idp_session);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find(
+      [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
 }
 
 bool SessionIndex::contains(const std::string& local_id) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto found = sessions_.find(local_id);
-  if (found == sessions_.end()) return false;
-  if (found->second.expires && unix_ms(*found->second.expires) <= unix_ms(std::chrono::system_clock::now())) return false;
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto found = impl_->sessions.find(slot);
+  if (found == impl_->sessions.end()) return false;
+  auto now = unix_ms(std::chrono::system_clock::now());
+  if (!impl_->live(found->second, now)) return false;
+  if (now - found->second.last_used_ms >= 60000) found->second.last_used_ms = now;
   return true;
 }
 
 std::optional<SessionRecord> SessionIndex::take(const std::string& local_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto found = sessions_.find(local_id);
-  if (found == sessions_.end()) return std::nullopt;
-  SessionRecord record = found->second;
-  drop_locked(local_id);
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto found = impl_->sessions.find(slot);
+  if (found == impl_->sessions.end()) return std::nullopt;
+  SessionRecord record;
+  bool opened = impl_->open(slot, found->second, record);
+  impl_->drop(slot);
+  if (!opened) return std::nullopt;
   return record;
 }
 
@@ -748,7 +851,12 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
     }
     auto subject = have_subject ? subject_of(subject_source, issuer) : std::map<std::string, std::string>{};
     auto sessions = sessions_for(receiver, field.first, subject);
-    bool ends = receiver.end_on.count(field.first) && receiver.end_on[field.first] && !sessions.empty();
+    bool ends = false;
+    {
+      std::lock_guard<std::mutex> lock(receiver.mu);
+      auto listed = receiver.end_on.find(field.first);
+      ends = listed != receiver.end_on.end() && listed->second && !sessions.empty();
+    }
     SignalEvent event;
     event.type = field.first;
     event.jti = jti;
@@ -1113,6 +1221,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
   }
 #endif
   for (const std::string& item : default_ending_events()) core.end_on[item] = true;
+  for (const std::string& item : options.also_end_on) core.end_on[item] = true;
   core.subject_attribute = kDefaultSubject;
   core.description = options.description;
   core.poll_interval_ms = options.poll_interval_ms > 0 ? options.poll_interval_ms : 5000;
@@ -1141,6 +1250,11 @@ std::string SignalsReceiver::stream_id() const { return impl->core.stream_id(); 
 std::vector<std::string> SignalsReceiver::sessions_for_person(const std::string& person) const { return impl->core.index.by_person(person); }
 
 SessionIndex& SignalsReceiver::sessions() { return impl->core.index; }
+
+void SignalsReceiver::end_on(const std::string& event_type, bool ends) {
+  std::lock_guard<std::mutex> lock(impl->core.mu);
+  impl->core.end_on[event_type] = ends;
+}
 
 std::optional<std::string> SignalsReceiver::subject_error() const {
   std::lock_guard<std::mutex> lock(impl->core.mu);

@@ -681,6 +681,109 @@ void test_session_index() {
   }
 }
 
+// docs/token-cache.md: the envelope, the replay cache's hashed keys, the
+// index's lifetimes, redaction and the hardening helper.
+void tc_envelope() {
+  using namespace iya::saml::tokencache;
+  SecretKey key = SecretKey::Random();
+  SecretKey other = SecretKey::Random();
+  std::string a = Seal(key, "memory", "saml-session", "slot-1", "secret");
+  std::string b = Seal(key, "memory", "saml-session", "slot-1", "secret");
+  expect(a != b, "two seals of one value differ");
+  expect(a.find("secret") == std::string::npos, "the envelope does not carry the value");
+  std::string out;
+  expect(Open(key, "saml-session", "slot-1", a, out) && out == "secret", "the envelope opens");
+  expect(!Open(key, "saml-session", "slot-2", a, out), "not under another slot");
+  expect(!Open(key, "saml-replay", "slot-1", a, out), "not under another namespace");
+  expect(!Open(other, "saml-session", "slot-1", a, out), "not under another key");
+  std::string changed = a;
+  changed[changed.size() - 4] = changed[changed.size() - 4] == 'A' ? 'B' : 'A';
+  expect(!Open(key, "saml-session", "slot-1", changed, out), "a changed envelope does not open");
+}
+
+void tc_replay_cache() {
+  iya::saml::ReplayCache cache(4);
+  auto later = iya::saml::unix_ms(std::chrono::system_clock::now()) + 60000;
+  cache.check_and_record("https://idp.example _a1", later);
+  bool refused = false;
+  try {
+    cache.check_and_record("https://idp.example _a1", later);
+  } catch (const iya::saml::Failure& failure) {
+    refused = std::string(failure.kind) == "replay";
+  }
+  expect(refused, "the second use is a replay");
+  cache.check_and_record("https://other.example _a1", later);
+}
+
+void tc_index_lifetimes() {
+  iya::saml::SessionIndex index;
+  iya::saml::SessionRecord record;
+  record.local_id = "L-1";
+  record.person = "urn:uuid:alice";
+  record.email = "Alice@Example.com";
+  record.idp_session = "IDP-1";
+  index.add(record);
+  expect(index.contains("L-1"), "found");
+  expect(index.by_email("alice@example.com") == std::vector<std::string>{"L-1"}, "by email, folded");
+  auto taken = index.take("L-1");
+  expect(taken && taken->person == "urn:uuid:alice" && taken->idp_session == "IDP-1", "take gives the record back");
+  expect(!index.contains("L-1"), "taken is gone");
+  index.add(record);
+  index.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  expect(!index.contains("L-1") && index.by_person("urn:uuid:alice").empty(), "past the absolute lifetime");
+  index.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(0));
+  index.add(record);
+  expect(index.contains("L-1"), "both lifetimes off");
+}
+
+void tc_redaction() {
+  iya::saml::KeyPair pair;
+  pair.private_key_pem = "-----BEGIN PRIVATE KEY-----\nsecretbytes\n-----END PRIVATE KEY-----\n";
+  pair.fingerprint_sha256 = "ab:cd";
+  std::ostringstream out;
+  out << pair;
+  expect(out.str().find("secretbytes") == std::string::npos && out.str().find("<redacted>") != std::string::npos, "the key is redacted");
+}
+
+void tc_hardening() {
+  iya::saml::harden_process(iya::saml::kHardenNoCoreFiles);
+}
+
+// Eight threads add, look up and end sessions of their own people for ten
+// rounds started together; a person's lookup never names another's session.
+void tc_concurrency_sealed_index() {
+  for (int round = 0; round < 10 && !g_failed; round++) {
+    iya::saml::SessionIndex index;
+    const int kThreads = 8;
+    Barrier start(kThreads);
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; t++) {
+      threads.emplace_back([&, t] {
+        std::string me = "p" + std::to_string(t);
+        start.wait();
+        for (int i = 0; i < 50; i++) {
+          iya::saml::SessionRecord record;
+          record.local_id = me + "-" + std::to_string(i);
+          record.person = me;
+          record.idp_session = me + "-idp";
+          index.add(record);
+          for (const std::string& id : index.by_idp_session(me + "-idp")) {
+            if (id.compare(0, me.size() + 1, me + "-") != 0) wrong++;
+          }
+          if (i % 2) index.remove(record.local_id);
+        }
+      });
+    }
+    for (auto& thread : threads) thread.join();
+    expect(wrong == 0, "a lookup named another person's session");
+    for (int t = 0; t < kThreads; t++) {
+      expect(index.by_person("p" + std::to_string(t)).size() == 25, "each person keeps 25 sessions");
+    }
+  }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -695,6 +798,12 @@ int main(int argc, char** argv) {
     else if (name == "concurrency_ssf_poll_versus_stop") test_poll_versus_stop();
     else if (name == "concurrency_ssf_revoked_one_person") test_revoked_one_person();
     else if (name == "concurrency_session_index") test_session_index();
+    else if (name == "tc_envelope") tc_envelope();
+    else if (name == "tc_replay_cache") tc_replay_cache();
+    else if (name == "tc_index_lifetimes") tc_index_lifetimes();
+    else if (name == "tc_redaction") tc_redaction();
+    else if (name == "tc_hardening") tc_hardening();
+    else if (name == "tc_concurrency_sealed_index") tc_concurrency_sealed_index();
     else {
       std::cerr << "unknown case " << name << "\n";
       return 2;

@@ -658,8 +658,9 @@ ReplayCache::ReplayCache(int max_entries) : max_(max_entries > 0 ? max_entries :
 
 void ReplayCache::check_and_record(const std::string& assertion_id, std::int64_t expires_ms) {
   std::int64_t now = unix_ms(std::chrono::system_clock::now());
+  std::string slot = tokencache::SlotKey(&key_, "saml-replay", assertion_id);
   std::lock_guard<std::mutex> lock(mu_);
-  auto found = entries_.find(assertion_id);
+  auto found = entries_.find(slot);
   if (found != entries_.end() && found->second > now) throw Failure("replay", "the assertion " + assertion_id.substr(assertion_id.find(' ') + 1) + " has been accepted before");
   if (static_cast<int>(entries_.size()) >= max_) {
     for (auto it = entries_.begin(); it != entries_.end();) {
@@ -668,7 +669,7 @@ void ReplayCache::check_and_record(const std::string& assertion_id, std::int64_t
     }
     if (static_cast<int>(entries_.size()) >= max_) throw Failure("replay", "the replay cache holds " + std::to_string(max_) + " live assertions and cannot record another");
   }
-  entries_[assertion_id] = expires_ms;
+  entries_[slot] = expires_ms;
 }
 
 std::string node_local(xmlNodePtr node) {
