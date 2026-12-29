@@ -374,6 +374,28 @@ std::vector<std::string> SessionIndex::by_idp_session(const std::string& idp_ses
       [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
 }
 
+std::vector<std::string> SessionIndex::by_account_of_idp_session(const std::string& idp_session) const {
+  std::string want = impl_->hash("saml-idp-session", idp_session);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto of_session = [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); };
+  std::vector<std::string> people;
+  std::vector<std::string> mails;
+  for (const auto& row : impl_->sessions) {
+    if (!of_session(row.second)) continue;
+    if (!row.second.person.empty()) people.push_back(row.second.person);
+    else if (!row.second.email.empty()) mails.push_back(row.second.email);
+  }
+  auto among = [](const std::vector<std::string>& hashes, const std::string& h) {
+    bool hit = false;
+    for (const auto& one : hashes) hit = tokencache::Same(one, h) || hit;
+    return hit;
+  };
+  return impl_->find([&](const Impl::Held& h) {
+    return of_session(h) || (!h.person.empty() && among(people, h.person)) ||
+           (h.person.empty() && !h.email.empty() && among(mails, h.email));
+  });
+}
+
 bool SessionIndex::contains(const std::string& local_id) const {
   std::string slot = impl_->hash("saml-session-id", local_id);
   std::lock_guard<std::mutex> lock(impl_->mu);
@@ -781,15 +803,18 @@ Json ensure_stream(ReceiverImpl& receiver) {
 
 std::vector<std::string> sessions_for(ReceiverImpl& receiver, const std::string& event_type, const std::map<std::string, std::string>& subject) {
   if (event_type == event_uri("verification") || event_type == event_uri("stream_updated")) return {};
+  // Only CAEP session-revoked narrows to the session a complex subject
+  // names. Every other event is about the account: every session of its
+  // person (or email), and, when the subject names only a session, every
+  // session of the people that session belongs to.
   auto idp_session = subject.find("idp_session");
-  if (idp_session != subject.end() && !idp_session->second.empty()) {
-    auto found = receiver.index.by_idp_session(idp_session->second);
-    if (!found.empty() || event_type == event_uri("session_revoked")) return found;
-  }
+  bool has_session = idp_session != subject.end() && !idp_session->second.empty();
+  if (has_session && event_type == event_uri("session_revoked")) return receiver.index.by_idp_session(idp_session->second);
   auto person = subject.find("person");
   if (person != subject.end() && !person->second.empty()) return receiver.index.by_person(person->second);
   auto email = subject.find("email");
   if (email != subject.end() && !email->second.empty()) return receiver.index.by_email(email->second);
+  if (has_session) return receiver.index.by_account_of_idp_session(idp_session->second);
   return {};
 }
 

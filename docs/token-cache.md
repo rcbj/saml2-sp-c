@@ -33,7 +33,7 @@ After an upgrade nothing persists to change: both caches live only in memory and
 
 ## Upgrading from 0.4
 
-- **The C++ ABI of `SessionIndex` changed**: it holds its rows behind a private implementation now (and `set_lifetimes` is new), and `ReceiverOptions` gained `also_end_on`. Rebuild everything that includes `iya/saml.hpp`. The C API only gained functions.
+- **The C++ ABI of `SessionIndex` changed**: it holds its rows behind a private implementation now (`set_lifetimes` and `by_account_of_idp_session` are new), and `ReceiverOptions` gained `also_end_on`. Rebuild everything that includes `iya/saml.hpp`. The C API only gained functions.
 - Nothing persisted changes: both caches live in memory and start empty.
 
 ## The opt-in hardening

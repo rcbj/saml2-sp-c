@@ -21,6 +21,8 @@
 //
 // The stub transmitter binds 127.0.0.1 on a port the kernel picks.
 
+#include <algorithm>
+
 #include "iya/saml.hpp"
 #include "internal.hpp"
 
@@ -636,6 +638,43 @@ void test_revoked_one_person() {
   }
 }
 
+// An account-wide event whose subject is complex {user, session} ends every
+// session of the user, and one naming only a session ends every session of
+// that session's person; B is never touched.
+void test_account_event_complex() {
+  for (const char* event : {"account_disabled", "credential_compromise", "sessions_revoked"}) {
+    for (int only_session = 0; only_session < 2; only_session++) {
+      Transmitter tx;
+      Record record;
+      iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+      options.add_subjects = false;
+      auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+      receiver.start();
+      receiver.track("A-1", login_of("urn:uuid:alice", "IDP-A1"));
+      receiver.track("A-2", login_of("urn:uuid:alice", "IDP-A2"));
+      receiver.track("B-1", login_of("urn:uuid:bob", "IDP-B1"));
+      std::string user = "\"user\":{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() + "\",\"sub\":\"urn:uuid:alice\"},";
+      std::string subject = "{\"format\":\"complex\"," + (only_session ? std::string() : user) +
+                            "\"session\":{\"format\":\"opaque\",\"id\":\"IDP-A1\"}}";
+      std::string jti = tx.put_set(iya::saml::event_uri(event), subject);
+      receiver.poll_once();
+      receiver.poll_once();
+      {
+        std::lock_guard<std::mutex> lock(record.mu);
+        std::vector<std::string> ended = record.ended;
+        std::sort(ended.begin(), ended.end());
+        expect(ended == (std::vector<std::string>{"A-1", "A-2"}),
+               std::string(event) + (only_session ? " naming a session" : " with a complex subject") +
+                   " ended every session of the person");
+      }
+      expect(tx.acked(jti), "the SET was acknowledged");
+      expect(receiver.sessions().contains("B-1"), "B is still signed in");
+      receiver.stop();
+      if (g_failed) return;
+    }
+  }
+}
+
 // One index, eight threads: each adds its own sessions, finds them, takes some
 // and removes others, while all the threads search. Nothing is lost or crossed.
 void test_session_index() {
@@ -802,6 +841,7 @@ int main(int argc, char** argv) {
     else if (name == "concurrency_ssf_stop_during_start") test_stop_during_start();
     else if (name == "concurrency_ssf_poll_versus_stop") test_poll_versus_stop();
     else if (name == "concurrency_ssf_revoked_one_person") test_revoked_one_person();
+    else if (name == "concurrency_ssf_account_event_complex") test_account_event_complex();
     else if (name == "concurrency_session_index") test_session_index();
     else if (name == "tc_envelope") tc_envelope();
     else if (name == "tc_replay_cache") tc_replay_cache();

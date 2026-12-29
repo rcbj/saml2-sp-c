@@ -197,6 +197,7 @@ set(CONCURRENCY_CASES
   concurrency_ssf_stop_during_start
   concurrency_ssf_poll_versus_stop
   concurrency_ssf_revoked_one_person
+  concurrency_ssf_account_event_complex
   concurrency_session_index
   tc_envelope
   tc_replay_cache

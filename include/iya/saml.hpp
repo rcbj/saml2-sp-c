@@ -113,6 +113,9 @@ class SessionIndex {
   std::vector<std::string> by_person(const std::string& person) const;
   std::vector<std::string> by_email(const std::string& email) const;
   std::vector<std::string> by_idp_session(const std::string& idp_session) const;
+  // Every session of the people (or, without a person, the email addresses)
+  // the rows of this IdP session belong to, those rows included.
+  std::vector<std::string> by_account_of_idp_session(const std::string& idp_session) const;
   void set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime);
 
  private:
