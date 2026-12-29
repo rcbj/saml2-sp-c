@@ -255,7 +255,7 @@ struct SessionIndex::Impl {
   std::map<std::string, Held> sessions;
   std::vector<std::string> order;
   int max = 100000;
-  std::int64_t idle_ms = 86400LL * 1000;
+  std::int64_t idle_ms = 0;
   std::int64_t absolute_ms = 2592000LL * 1000;
 
   std::string hash(const char* what, const std::string& value) const {

@@ -93,9 +93,9 @@ struct SessionRecord {
 // What the receiver knows of the application's sign-ins (docs/token-cache.md):
 // each row is sealed (AES-256-GCM) under a random key made with the index and
 // held only in memory, and looked up by HMAC-SHA-256 of its id, person, email
-// and IdP session, never by the values themselves. A row idle for the idle
-// timeout (default 24 hours) or older than the absolute lifetime (default 30
-// days) is gone at the next read; 0 turns either off.
+// and IdP session, never by the values themselves. A row older than the
+// absolute lifetime (default 30 days) or idle for the idle timeout (off by
+// default) is gone at the next read; 0 turns either off.
 class SessionIndex {
  public:
   explicit SessionIndex(int max_entries = 100000);
