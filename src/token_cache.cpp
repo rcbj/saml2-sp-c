@@ -8,9 +8,10 @@
 #include <openssl/evp.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
+#ifdef __linux__
+#include <sys/prctl.h>
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -27,6 +28,10 @@ const char *const kLabel = "iya-token-cache/v1";
 namespace {
 
 std::atomic<bool> g_lock_keys{false};
+
+// The secure heap kLockKeys sets up (a power of two; each key is 32 bytes).
+constexpr size_t kSecureHeapBytes = 64 * 1024;
+constexpr int kSecureHeapMin = 32;
 
 constexpr size_t kTagBytes = 16;
 
@@ -103,13 +108,26 @@ bool Same(const std::string &a, const std::string &b) {
 std::string Harden(unsigned flags) {
   std::string failed;
   if (flags & kNoDumps) {
+#ifdef __linux__
     if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) failed += std::string("prctl(PR_SET_DUMPABLE): ") + std::strerror(errno) + "; ";
+#else
+    failed += "prctl(PR_SET_DUMPABLE): not supported on this platform; ";
+#endif
   }
   if (flags & kNoCoreFiles) {
     struct rlimit none = {0, 0};
     if (setrlimit(RLIMIT_CORE, &none) != 0) failed += std::string("setrlimit(RLIMIT_CORE): ") + std::strerror(errno) + "; ";
   }
-  if (flags & kLockKeys) g_lock_keys.store(true);
+  if (flags & kLockKeys) {
+    // OpenSSL's secure heap: one mmapped arena with guard pages, mlocked and
+    // (on Linux) MADV_DONTDUMP, so a key never shares a page whose unlock
+    // another free could cause, and nothing is locked per key. Keys made
+    // before this call stay where they are.
+    int done = CRYPTO_secure_malloc_initialized() ? 1 : CRYPTO_secure_malloc_init(kSecureHeapBytes, kSecureHeapMin);
+    if (done == 0) failed += "the OpenSSL secure heap: not supported on this platform, or it could not be made; ";
+    else if (done == 2) failed += "the OpenSSL secure heap: made, but it could not be fully protected (locked into memory, or guarded); ";
+    if (done != 0) g_lock_keys.store(true);
+  }
   if (!failed.empty()) failed.resize(failed.size() - 2);
   return failed;
 }
@@ -127,10 +145,9 @@ SecretKey &SecretKey::operator=(const SecretKey &other) {
   return *this;
 }
 
-SecretKey::SecretKey(SecretKey &&other) noexcept : p_(other.p_), n_(other.n_), locked_(other.locked_) {
+SecretKey::SecretKey(SecretKey &&other) noexcept : p_(other.p_), n_(other.n_) {
   other.p_ = nullptr;
   other.n_ = 0;
-  other.locked_ = false;
 }
 
 SecretKey &SecretKey::operator=(SecretKey &&other) noexcept {
@@ -138,10 +155,8 @@ SecretKey &SecretKey::operator=(SecretKey &&other) noexcept {
     Clear();
     p_ = other.p_;
     n_ = other.n_;
-    locked_ = other.locked_;
     other.p_ = nullptr;
     other.n_ = 0;
-    other.locked_ = false;
   }
   return *this;
 }
@@ -151,20 +166,21 @@ SecretKey::~SecretKey() { Clear(); }
 void SecretKey::Assign(const unsigned char *p, size_t n) {
   Clear();
   if (!p || !n) return;
-  p_ = new unsigned char[n];
+  // The secure heap when there is one; otherwise (or when it is full) the
+  // ordinary heap, which OPENSSL_secure_clear_free also frees.
+  void *at = OPENSSL_secure_malloc(n);
+  if (!at) at = OPENSSL_malloc(n);
+  if (!at) throw std::bad_alloc();
+  p_ = static_cast<unsigned char *>(at);
   n_ = n;
   std::memcpy(p_, p, n);
-  if (LockingKeys()) locked_ = mlock(p_, n_) == 0;
 }
 
 void SecretKey::Clear() {
   if (!p_) return;
-  OPENSSL_cleanse(p_, n_);
-  if (locked_) munlock(p_, n_);
-  delete[] p_;
+  OPENSSL_secure_clear_free(p_, n_);
   p_ = nullptr;
   n_ = 0;
-  locked_ = false;
 }
 
 SecretKey SecretKey::Random() {
@@ -185,25 +201,16 @@ namespace {
 
 // The algorithms are fetched once, when first used, and kept for the life of
 // the process: a fetch per call goes through OpenSSL's method store every
-// time, and a fetched algorithm (and an HMAC context holding its digest,
-// duplicated per call) is safe to use from every thread at once.
+// time, and a fetched algorithm is safe to use from every thread at once.
+// Every call makes its own context from them.
 struct Algorithms {
   EVP_MD *sha256 = nullptr;
   EVP_CIPHER *aes_gcm = nullptr;
   EVP_MAC *hmac = nullptr;
-  EVP_MAC_CTX *hmac_sha256 = nullptr;
   Algorithms() {
     sha256 = EVP_MD_fetch(nullptr, "SHA256", nullptr);
     aes_gcm = EVP_CIPHER_fetch(nullptr, "AES-256-GCM", nullptr);
     hmac = EVP_MAC_fetch(nullptr, "HMAC", nullptr);
-    hmac_sha256 = hmac ? EVP_MAC_CTX_new(hmac) : nullptr;
-    char digest[] = "SHA256";
-    OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
-                           OSSL_PARAM_construct_end()};
-    if (hmac_sha256 && EVP_MAC_CTX_set_params(hmac_sha256, params) != 1) {
-      EVP_MAC_CTX_free(hmac_sha256);
-      hmac_sha256 = nullptr;
-    }
   }
   Algorithms(const Algorithms &) = delete;
   Algorithms &operator=(const Algorithms &) = delete;
@@ -225,11 +232,14 @@ std::string Sha256(const std::string &message) {
   return std::string(reinterpret_cast<char *>(sum), n);
 }
 
-std::string HmacSha256(const SecretKey &key, const std::string &message) {
-  EVP_MAC_CTX *ctx = Algs().hmac_sha256 ? EVP_MAC_CTX_dup(Algs().hmac_sha256) : nullptr;
+std::string HmacSha256(KeyRef key, const std::string &message) {
+  EVP_MAC_CTX *ctx = Algs().hmac ? EVP_MAC_CTX_new(Algs().hmac) : nullptr;
+  char digest[] = "SHA256";
+  OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, digest, 0),
+                         OSSL_PARAM_construct_end()};
   unsigned char out[EVP_MAX_MD_SIZE];
   size_t n = 0;
-  bool ok = ctx && EVP_MAC_init(ctx, key.data(), key.size(), nullptr) == 1 &&
+  bool ok = ctx && key.n && EVP_MAC_init(ctx, key.p, key.n, params) == 1 &&
             EVP_MAC_update(ctx, reinterpret_cast<const unsigned char *>(message.data()), message.size()) == 1 &&
             EVP_MAC_final(ctx, out, &n, sizeof out) == 1;
   EVP_MAC_CTX_free(ctx);
@@ -275,12 +285,17 @@ bool UnB64Url(const std::string &text, std::string &out) {
       out.clear();
       return false;
     }
-    acc = (acc << 6) | static_cast<uint32_t>(at - kB64);
+    acc = ((acc << 6) | static_cast<uint32_t>(at - kB64)) & 0xffff;
     bits += 6;
     if (bits >= 8) {
       bits -= 8;
       out.push_back(static_cast<char>((acc >> bits) & 0xff));
     }
+  }
+  // The bits the last character carries beyond the last byte must be zero.
+  if (bits > 0 && (acc & ((1u << bits) - 1)) != 0) {
+    out.clear();
+    return false;
   }
   return true;
 }
@@ -294,6 +309,15 @@ std::string SlotKey(const SecretKey *index_key, const std::string &ns, const std
   return B64Url(sum);
 }
 
+std::string SlotKey(KeyRef index_key, const std::string &ns, const std::string &id) {
+  std::string message = ns;
+  message.push_back('\0');
+  message += id;
+  std::string sum = index_key.n ? HmacSha256(index_key, message) : Sha256(message);
+  Wipe(message);
+  return B64Url(sum);
+}
+
 bool ValidKid(const std::string &kid) {
   if (kid.empty() || kid.size() > 64) return false;
   for (char c : kid)
@@ -303,9 +327,9 @@ bool ValidKid(const std::string &kid) {
   return true;
 }
 
-std::string Seal(const SecretKey &key, const std::string &kid, const std::string &ns, const std::string &slot,
+std::string Seal(KeyRef key, const std::string &kid, const std::string &ns, const std::string &slot,
                  const std::string &plaintext) {
-  if (key.size() != kKeyBytes) throw std::runtime_error("a token cache key must be 32 bytes");
+  if (key.n != kKeyBytes) throw std::runtime_error("a token cache key must be 32 bytes");
   if (!ValidKid(kid)) throw std::runtime_error("a token cache key id must be 1 to 64 of A-Z a-z 0-9 . _ -");
   std::string nonce = Random(kNonceBytes);
   std::string aad = Aad(ns, slot, kid);
@@ -315,7 +339,7 @@ std::string Seal(const SecretKey &key, const std::string &kid, const std::string
   int total = 0;
   bool ok = ctx && Algs().aes_gcm && EVP_EncryptInit_ex(ctx, Algs().aes_gcm, nullptr, nullptr, nullptr) == 1 &&
             EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kNonceBytes), nullptr) == 1 &&
-            EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.data(),
+            EVP_EncryptInit_ex(ctx, nullptr, nullptr, key.p,
                                reinterpret_cast<const unsigned char *>(nonce.data())) == 1 &&
             EVP_EncryptUpdate(ctx, nullptr, &len, reinterpret_cast<const unsigned char *>(aad.data()),
                               static_cast<int>(aad.size())) == 1;
@@ -340,31 +364,40 @@ bool EnvelopeKid(const std::string &text, std::string &kid) {
   return true;
 }
 
-bool Open(const SecretKey &key, const std::string &ns, const std::string &slot, const std::string &text,
+bool Open(KeyRef key, const std::string &ns, const std::string &slot, const std::string &text,
           std::string &plaintext) {
   plaintext.clear();
+  if (key.n != kKeyBytes) throw std::runtime_error("a token cache key must be 32 bytes");
   Envelope env;
-  if (key.size() != kKeyBytes || !Parse(text, env)) return false;
+  if (!Parse(text, env)) return false;
   std::string aad = Aad(ns, slot, env.kid);
   size_t body = env.ct.size() - kTagBytes;
   std::vector<unsigned char> out(body + 1);
   EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
   int len = 0;
   int total = 0;
-  bool ok = ctx && Algs().aes_gcm && EVP_DecryptInit_ex(ctx, Algs().aes_gcm, nullptr, nullptr, nullptr) == 1 &&
-            EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kNonceBytes), nullptr) == 1 &&
-            EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.data(),
-                               reinterpret_cast<const unsigned char *>(env.nonce.data())) == 1 &&
-            EVP_DecryptUpdate(ctx, nullptr, &len, reinterpret_cast<const unsigned char *>(aad.data()),
-                              static_cast<int>(aad.size())) == 1;
-  if (ok && body) {
-    ok = EVP_DecryptUpdate(ctx, out.data(), &len, reinterpret_cast<const unsigned char *>(env.ct.data()),
-                           static_cast<int>(body)) == 1;
+  // Everything up to the tag check is OpenSSL working or not, and says
+  // nothing about the entry: a failure there throws.
+  bool ready = ctx && Algs().aes_gcm && EVP_DecryptInit_ex(ctx, Algs().aes_gcm, nullptr, nullptr, nullptr) == 1 &&
+               EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, static_cast<int>(kNonceBytes), nullptr) == 1 &&
+               EVP_DecryptInit_ex(ctx, nullptr, nullptr, key.p,
+                                  reinterpret_cast<const unsigned char *>(env.nonce.data())) == 1 &&
+               EVP_DecryptUpdate(ctx, nullptr, &len, reinterpret_cast<const unsigned char *>(aad.data()),
+                                 static_cast<int>(aad.size())) == 1;
+  if (ready && body) {
+    ready = EVP_DecryptUpdate(ctx, out.data(), &len, reinterpret_cast<const unsigned char *>(env.ct.data()),
+                              static_cast<int>(body)) == 1;
     total = len;
   }
-  ok = ok && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, static_cast<int>(kTagBytes),
-                                 const_cast<char *>(env.ct.data() + body)) == 1;
-  ok = ok && EVP_DecryptFinal_ex(ctx, out.data() + total, &len) == 1;
+  ready = ready && EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, static_cast<int>(kTagBytes),
+                                       const_cast<char *>(env.ct.data() + body)) == 1;
+  if (!ready) {
+    EVP_CIPHER_CTX_free(ctx);
+    OPENSSL_cleanse(out.data(), out.size());
+    throw std::runtime_error("the token cache could not decrypt an entry (OpenSSL failed)");
+  }
+  // The tag: the one failure that means the entry is not what was written.
+  bool ok = EVP_DecryptFinal_ex(ctx, out.data() + total, &len) == 1;
   EVP_CIPHER_CTX_free(ctx);
   if (ok) plaintext.assign(reinterpret_cast<char *>(out.data()), static_cast<size_t>(total));
   OPENSSL_cleanse(out.data(), out.size());

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace iya::saml {
@@ -311,8 +312,12 @@ SessionIndex::~SessionIndex() = default;
 
 void SessionIndex::set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime) {
   std::lock_guard<std::mutex> lock(impl_->mu);
-  impl_->idle_ms = idle_timeout.count() > 0 ? static_cast<std::int64_t>(idle_timeout.count()) * 1000 : 0;
-  impl_->absolute_ms = absolute_lifetime.count() > 0 ? static_cast<std::int64_t>(absolute_lifetime.count()) * 1000 : 0;
+  // Seconds to milliseconds, clamped so a huge value cannot overflow: past
+  // the clamp (about 292 million years) it is as good as off.
+  constexpr std::int64_t kMaxSec = std::numeric_limits<std::int64_t>::max() / 1000;
+  auto ms = [&](std::int64_t sec) -> std::int64_t { return sec <= 0 ? 0 : (sec > kMaxSec ? kMaxSec : sec) * 1000; };
+  impl_->idle_ms = ms(static_cast<std::int64_t>(idle_timeout.count()));
+  impl_->absolute_ms = ms(static_cast<std::int64_t>(absolute_lifetime.count()));
 }
 
 void SessionIndex::add(SessionRecord record) {

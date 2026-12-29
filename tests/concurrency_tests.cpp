@@ -35,6 +35,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <limits>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -735,6 +736,10 @@ void tc_index_lifetimes() {
   index.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(0));
   index.add(record);
   expect(index.contains("L-1"), "both lifetimes off");
+  index.set_lifetimes(std::chrono::seconds(std::numeric_limits<std::int64_t>::max()),
+                      std::chrono::seconds(std::numeric_limits<std::int64_t>::max()));
+  index.add(record);
+  expect(index.contains("L-1"), "a huge lifetime is clamped, not overflowed");
 }
 
 void tc_redaction() {

@@ -154,8 +154,8 @@ int iya_saml_receiver_sessions_for_person(const iya_saml_receiver* receiver, con
    in seconds (defaults 0, off, and 2592000; 0 turns one off).
    iya_saml_harden_process: IYA_SAML_HARDEN_NO_DUMPS is
    prctl(PR_SET_DUMPABLE, 0), IYA_SAML_HARDEN_NO_CORE_FILES is
-   setrlimit(RLIMIT_CORE, 0), IYA_SAML_HARDEN_LOCK_KEYS locks every cache key
-   made afterwards into memory (mlock); 0, or -1 naming a step that failed (the
+   setrlimit(RLIMIT_CORE, 0), IYA_SAML_HARDEN_LOCK_KEYS holds every cache key
+   made afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only); 0, or -1 naming a step that failed (the
    others apply). The library never calls it. */
 void iya_saml_receiver_end_on(iya_saml_receiver* receiver, const char* event_type, int ends);
 void iya_saml_receiver_set_session_lifetimes(iya_saml_receiver* receiver, long idle_timeout_sec,

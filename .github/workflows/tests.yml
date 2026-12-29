@@ -17,3 +17,15 @@ jobs:
       # entropy (the runner's default); 28 is what it supports.
       - run: sudo sysctl -w vm.mmap_rnd_bits=28
       - run: docker build --target test --build-arg TSAN=required .
+  # The library compiles on macOS (the conan recipe allows it). Only the
+  # library: the test suite and the programs are Linux-only and run above.
+  macos-build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: brew install openssl@3
+      - run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"
+          -DIYA_SAML_PEP=OFF -DIYA_SAML_BUILD_TESTS=OFF -DIYA_SAML_BUILD_PROGRAMS=OFF
+      - run: cmake --build build -j3

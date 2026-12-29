@@ -31,15 +31,20 @@ What this library does **not** do, because it caches no tokens: key providers fo
 
 After an upgrade nothing persists to change: both caches live only in memory and start empty.
 
+## Upgrading from 0.4
+
+- **The C++ ABI of `SessionIndex` changed**: it holds its rows behind a private implementation now (and `set_lifetimes` is new), and `ReceiverOptions` gained `also_end_on`. Rebuild everything that includes `iya/saml.hpp`. The C API only gained functions.
+- Nothing persisted changes: both caches live in memory and start empty.
+
 ## The opt-in hardening
 
 `iya::saml::harden_process(flags)` (`iya_saml_harden_process`) is for the application to call, once, at start:
 
 | Flag | Effect |
 |---|---|
-| `kHardenNoDumps` (`IYA_SAML_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user |
+| `kHardenNoDumps` (`IYA_SAML_HARDEN_NO_DUMPS`) | `prctl(PR_SET_DUMPABLE, 0)`: no core dump, and no `ptrace` attach by the same user. Linux only; elsewhere it reports "not supported on this platform" |
 | `kHardenNoCoreFiles` (`IYA_SAML_HARDEN_NO_CORE_FILES`) | `setrlimit(RLIMIT_CORE, 0)` |
-| `kHardenLockKeys` (`IYA_SAML_HARDEN_LOCK_KEYS`) | every cache key made afterwards is locked into memory (`mlock`) |
+| `kHardenLockKeys` (`IYA_SAML_HARDEN_LOCK_KEYS`) | makes OpenSSL's secure heap (`CRYPTO_secure_malloc_init`, 64 KiB) unless the application already has: one arena with guard pages, locked into memory and on Linux excluded from core dumps (`MADV_DONTDUMP`); every cache key made afterwards is held there |
 
 A step that fails is reported (`Failure("config")`, or `-1` with `err` set) and the others still apply.
 
