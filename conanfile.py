@@ -64,6 +64,8 @@ class IyaSaml2SpConan(ConanFile):
         # CMake finds them through pkg-config. Where the system does not
         # package them, scripts/build-crypto-deps.sh builds both, pinned and
         # checksummed, into a prefix; set PKG_CONFIG_PATH to its lib/pkgconfig.
+        # Run it with OPENSSL_PREFIX set to this recipe's resolved openssl
+        # package folder, so every library links the same OpenSSL.
         # validate() refuses the build when they cannot be found.
         self.requires("openssl/[>=3.5 <4]")
         self.requires("libxml2/[>=2.12 <3]")

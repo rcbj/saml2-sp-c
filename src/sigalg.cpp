@@ -95,6 +95,34 @@ bool digest_verify(EVP_PKEY* key, const EVP_MD* md, int rsa_padding, const unsig
   return EVP_DigestVerify(ctx.get(), sig, sig_len, data, len) == 1;
 }
 
+// The RSA public key of a JWK: an odd exponent other than 1 and a modulus of
+// 2048 bits or more, or none.
+Pkey rsa_key(const Jwk& jwk) {
+  Bytes n;
+  Bytes e;
+  if (!b64url(jwk.n, n) || !b64url(jwk.e, e) || n.empty() || e.empty()) return nullptr;
+  BIGNUM* bn = BN_bin2bn(n.data(), static_cast<int>(n.size()), nullptr);
+  BIGNUM* be = BN_bin2bn(e.data(), static_cast<int>(e.size()), nullptr);
+  EVP_PKEY* key = nullptr;
+  if (bn && be && BN_is_odd(be) && !BN_is_one(be) && BN_num_bits(bn) >= 2048) {
+    OSSL_PARAM_BLD* bld = OSSL_PARAM_BLD_new();
+    OSSL_PARAM* params = nullptr;
+    if (bld && OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_N, bn) == 1 &&
+        OSSL_PARAM_BLD_push_BN(bld, OSSL_PKEY_PARAM_RSA_E, be) == 1) {
+      params = OSSL_PARAM_BLD_to_param(bld);
+    }
+    std::unique_ptr<EVP_PKEY_CTX, PkeyCtxFree> ctx(EVP_PKEY_CTX_new_from_name(nullptr, "RSA", nullptr));
+    if (params && ctx && EVP_PKEY_fromdata_init(ctx.get()) == 1) {
+      if (EVP_PKEY_fromdata(ctx.get(), &key, EVP_PKEY_PUBLIC_KEY, params) != 1) key = nullptr;
+    }
+    OSSL_PARAM_free(params);
+    OSSL_PARAM_BLD_free(bld);
+  }
+  BN_free(bn);
+  BN_free(be);
+  return Pkey(key);
+}
+
 // ECDSA
 
 struct Curve {
@@ -467,6 +495,12 @@ bool jwk_applies(const std::string& alg, const std::string& kid, const Jwk& key)
 bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signing_input, const unsigned char* sig,
                 size_t sig_len) {
   if (!jwk_applies(alg, "", key) || sig == nullptr) return false;
+  // A compact token of more than 1 MiB is refused on every row, the cap
+  // libjwt applies on the standard ones.
+  constexpr size_t kMaxToken = static_cast<size_t>(1) << 20;
+  if (signing_input.size() > kMaxToken || sig_len > kMaxToken ||
+      signing_input.size() + 1 + (sig_len * 4 + 2) / 3 > kMaxToken)
+    return false;
   jose_std::init();
   // The provider is the algorithm table's (src/crypto_table.cpp). The checks
   // above, and the caller's (the key from the JWKS by kid, the refusals), are
@@ -478,6 +512,15 @@ bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signi
   }
   const auto* data = reinterpret_cast<const unsigned char*>(signing_input.data());
   size_t len = signing_input.size();
+  if (alg[0] == 'P') {
+    // RSASSA-PSS, with the salt length equal to the hash length (RFC 7518
+    // section 3.5) and MGF1 over the same hash.
+    const EVP_MD* md = rsa_md(alg);
+    if (md == nullptr || !jwk_meets_rules(key)) return false;
+    Pkey pub = rsa_key(key);
+    if (!pub) return false;
+    return digest_verify(pub.get(), md, RSA_PKCS1_PSS_PADDING, data, len, sig, sig_len);
+  }
   if (alg == "Ed25519") {
     // RFC 9864's fully-specified name, which libjwt does not read.
     Bytes x;

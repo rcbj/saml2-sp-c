@@ -105,14 +105,17 @@ bool jwk_set_json(const sigalg::Jwk& key, std::string& out) {
   return true;
 }
 
-// OpenSSL 3.5 keeps caches that the first use of each kind of key and each
-// algorithm fills (the fetched methods, the encoders libjwt writes a key's
-// PEM with), from whichever thread gets there first, and reads them without
-// a lock. init() fills them once per process, under std::call_once, before
-// any verification by either provider (sigalg::verify_jws calls it first):
-// it fetches the methods every row uses, and runs every Standard JWS
+// OpenSSL 3.5 fills caches on the first use of each kind of key and each
+// algorithm (the fetched methods, the encoders and decoders libjwt and this
+// library read and write keys with), and looks them up with lock-free,
+// RCU-style reads. Those are correct, but ThreadSanitizer cannot see their
+// ordering in an uninstrumented libcrypto and reports two threads' first
+// uses as a race. init() makes the first use happen once per process, under
+// std::call_once, before any verification by either provider
+// (sigalg::verify_jws calls it first): it fetches the methods every row
+// uses, reads and writes one key of each kind, and runs every Standard JWS
 // algorithm through libjwt against one key of each kty and curve with a
-// signature that does not verify. After it, concurrent callers only read.
+// signature that does not verify. tests/tsan.supp covers what it misses.
 struct Warm {
   std::string kty;
   std::string json;  // the one-key JWK set

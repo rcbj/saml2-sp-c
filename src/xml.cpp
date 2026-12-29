@@ -467,7 +467,14 @@ std::string verify_signed(xmlNodePtr element, const std::vector<X509*>& certs, c
         std::vector<unsigned char> raw;
         bool der = sigalg::ecdsa_der_as_raw(pub.key, reinterpret_cast<const unsigned char*>(sig_bytes.data()), sig_bytes.size(), raw);
         if (der) xmlNodeSetContent(signature_value, BAD_CAST b64_encode(raw.data(), raw.size()).c_str());
-        verified = xmlsec_std::verify(element, sig, pub.key, profile);
+        try {
+          verified = xmlsec_std::verify(element, sig, pub.key, profile);
+        } catch (...) {
+          // The document is the caller's: its SignatureValue goes back as it
+          // was, whatever the provider threw.
+          if (der) xmlNodeSetContent(signature_value, BAD_CAST sig_text.c_str());
+          throw;
+        }
         if (der) xmlNodeSetContent(signature_value, BAD_CAST sig_text.c_str());
         if (verified) break;
       }

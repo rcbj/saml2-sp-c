@@ -15,10 +15,11 @@
 
 namespace iya::saml::jose_std {
 
-// Fills OpenSSL's method caches and runs libjwt's first use of each kind of
-// key, once per process (std::call_once). Every verification calls it first,
-// whichever provider its row names, so no thread is the first to fill them
-// while another reads.
+// Fills OpenSSL's method, encoder and decoder caches and runs libjwt's first
+// use of each kind of key, once per process (std::call_once). Every
+// verification calls it first, whichever provider its row names, so
+// concurrent first uses do not reach OpenSSL's lock-free cache lookups
+// together (src/jose_std.cpp says why that matters to ThreadSanitizer).
 void init();
 
 // True when sig is alg's signature of signing_input (the protected header and

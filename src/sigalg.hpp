@@ -54,6 +54,12 @@ bool jwk_applies(const std::string& alg, const std::string& kid, const Jwk& key)
 // True when sig is alg's signature of signing_input under key. False for any
 // failure, a malformed key or a wrong length included. Throws Unavailable when
 // the running OpenSSL cannot do alg.
+//
+// signing_input is a JWS signing input, BASE64URL(header) "." BASE64URL(payload),
+// each canonical. On a Standard row (src/crypto_table.cpp) libjwt verifies it,
+// and libjwt verifies only a payload that is a JSON object: any other payload
+// (a hash, an HTTP message signature base) is false there, whatever the
+// signature. A signing input over 1 MiB is false on every row.
 bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signing_input, const unsigned char* sig,
                 size_t sig_len);
 

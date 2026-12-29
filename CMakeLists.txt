@@ -259,6 +259,8 @@ set(CRYPTO_TABLE_CASES
   TestEveryIyaRowNamesWhatItWaitsFor
   TestStandardAndIyaRowsRunInParallel
   TestNonCanonicalBase64urlIsRefused
+  TestPssSaltIsHashLength
+  TestDuplicateMemberNameIsRefused
   TestXmlProviderRefusesAKeyItCannotUse
   TestSignatureMethodWithAChildIsRefused)
 foreach(name ${CRYPTO_TABLE_CASES})

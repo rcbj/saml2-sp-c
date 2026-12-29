@@ -172,8 +172,13 @@ std::unique_ptr<xmlSecDSigCtx, DsigFree> dsig_ctx(const SignatureProfile& profil
   in_reference.push_back(profile.digest_method);
   if (!allow(ctx->enabledReferenceTransforms, in_reference)) return nullptr;
   // A same-document URI="#id" is resolved by xmlsec1's XPointer transform
-  // (xpointer(id('id'))), which has to be allowed for it. The URI itself is
-  // the caller's: exactly "#" and the consumed element's ID.
+  // (xpointer(id('id'))), which has to be allowed for it. That is safe here
+  // because nothing but that one URI reaches it: the caller's checks run
+  // before xmlsec1 is called and refuse any Reference but exactly one, with
+  // URI exactly "#" and the consumed element's registered ID, and any
+  // Transform not on the profile's allow-list (no XPath, no XSLT, no
+  // xpointer() expression of the signer's). The URI is never a signer's
+  // XPointer expression, and no other document is ever dereferenced.
   if (xmlSecPtrListAdd(ctx->enabledReferenceTransforms, const_cast<void*>(static_cast<const void*>(xmlSecTransformXPointerId))) < 0)
     return nullptr;
   return ctx;
