@@ -66,9 +66,6 @@ struct DsigFree {
 struct EncFree {
   void operator()(xmlSecEncCtxPtr ctx) const { xmlSecEncCtxDestroy(ctx); }
 };
-struct ListFree {
-  void operator()(xmlSecPtrListPtr list) const { xmlSecPtrListDestroy(list); }
-};
 struct MngrFree {
   void operator()(xmlSecKeysMngrPtr mngr) const { xmlSecKeysMngrDestroy(mngr); }
 };
@@ -145,15 +142,35 @@ bool register_id(xmlNodePtr element, const std::string& id) {
   return xmlAddID(nullptr, element->doc, BAD_CAST id.c_str(), attr) != nullptr;
 }
 
-std::unique_ptr<xmlSecDSigCtx, DsigFree> dsig_ctx(const SignatureProfile& profile, xmlSecPtrListPtr reference_transforms) {
+// Whether the SignedInfo of `signature` has its one SignatureMethod with no
+// element children.
+bool method_is_bare(xmlNodePtr signature) {
+  xmlNodePtr info = xmlSecFindChild(signature, xmlSecNodeSignedInfo, xmlSecDSigNs);
+  xmlNodePtr method = info ? xmlSecFindChild(info, xmlSecNodeSignatureMethod, xmlSecDSigNs) : nullptr;
+  if (!method) return false;
+  for (xmlNodePtr child = method->children; child; child = child->next)
+    if (child->type == XML_ELEMENT_NODE) return false;
+  return true;
+}
+
+std::unique_ptr<xmlSecDSigCtx, DsigFree> dsig_ctx(const SignatureProfile& profile) {
   std::unique_ptr<xmlSecDSigCtx, DsigFree> ctx(xmlSecDSigCtxCreate(nullptr));
   if (!ctx) return nullptr;
   ctx->enabledReferenceUris = xmlSecTransformUriTypeSameDocument;
+  // No Manifest in an Object is processed: one Reference, in SignedInfo.
+  ctx->flags |= XMLSEC_DSIG_FLAGS_IGNORE_MANIFESTS;
   if (!allow(&ctx->transformCtx.enabledTransforms, {profile.canonicalization, profile.signature_method})) return nullptr;
+  // The context owns this list from here on (xmlSecDSigCtxFinalize frees it).
+  ctx->enabledReferenceTransforms = xmlSecPtrListCreate(xmlSecTransformIdListId);
+  if (!ctx->enabledReferenceTransforms) return nullptr;
   std::vector<std::string> in_reference = profile.transforms;
   in_reference.push_back(profile.digest_method);
-  if (!allow(reference_transforms, in_reference)) return nullptr;
-  ctx->enabledReferenceTransforms = reference_transforms;
+  if (!allow(ctx->enabledReferenceTransforms, in_reference)) return nullptr;
+  // A same-document URI="#id" is resolved by xmlsec1's XPointer transform
+  // (xpointer(id('id'))), which has to be allowed for it. The URI itself is
+  // the caller's: exactly "#" and the consumed element's ID.
+  if (xmlSecPtrListAdd(ctx->enabledReferenceTransforms, const_cast<void*>(static_cast<const void*>(xmlSecTransformXPointerId))) < 0)
+    return nullptr;
   return ctx;
 }
 
@@ -168,9 +185,11 @@ bool verify(xmlNodePtr element, xmlNodePtr signature, EVP_PKEY* pkey, const Sign
   if (verified) verified->clear();
   init();
   if (!element || !signature || signature->parent != element || !register_id(element, profile.id)) return false;
-  std::unique_ptr<xmlSecPtrList, ListFree> reference_transforms(xmlSecPtrListCreate(xmlSecTransformIdListId));
-  if (!reference_transforms) return false;
-  auto ctx = dsig_ctx(profile, reference_transforms.get());
+  // SignatureMethod carries no parameters here. xmlsec1 would read a
+  // SignatureContext child as the ML-DSA / SLH-DSA context string, and
+  // post-quantum XML signatures require the empty context.
+  if (!method_is_bare(signature)) return false;
+  auto ctx = dsig_ctx(profile);
   if (!ctx) return false;
   Key key = key_of(pkey);
   if (!key) return false;
@@ -191,22 +210,18 @@ bool verify(xmlNodePtr element, xmlNodePtr signature, EVP_PKEY* pkey, const Sign
       if (ok) verified->assign(reinterpret_cast<const char*>(xmlSecBufferGetData(octets)), xmlSecBufferGetSize(octets));
     }
   }
-  ctx->enabledReferenceTransforms = nullptr;
   return ok;
 }
 
 void sign(xmlNodePtr element, xmlNodePtr signature, EVP_PKEY* pkey, const SignatureProfile& profile) {
   init();
   if (!element || !signature || !register_id(element, profile.id)) throw std::runtime_error("the element to sign has no usable ID");
-  std::unique_ptr<xmlSecPtrList, ListFree> reference_transforms(xmlSecPtrListCreate(xmlSecTransformIdListId));
-  if (!reference_transforms) throw std::runtime_error("xmlsec1 could not sign");
-  auto ctx = dsig_ctx(profile, reference_transforms.get());
+  auto ctx = dsig_ctx(profile);
   if (!ctx) throw std::runtime_error("xmlsec1 does not sign with " + profile.signature_method);
   Key key = key_of(pkey);
   if (!key) throw std::runtime_error("xmlsec1 cannot use this key");
   ctx->signKey = key.release();
   int ret = xmlSecDSigCtxSign(ctx.get(), signature);
-  ctx->enabledReferenceTransforms = nullptr;
   if (ret < 0 || ctx->status != xmlSecDSigStatusSucceeded) throw std::runtime_error("xmlsec1 could not sign with " + profile.signature_method);
 }
 
@@ -240,7 +255,23 @@ bool decrypt_key(xmlNodePtr encrypted_key, EVP_PKEY* pkey, const std::string& me
   std::unique_ptr<xmlSecEncCtx, EncFree> ctx(xmlSecEncCtxCreate(mngr.get()));
   if (!ctx) return false;
   ctx->mode = xmlSecEncCtxModeEncryptedKey;
-  if (!allow(&ctx->transformCtx.enabledTransforms, {method_uri})) return false;
+  std::vector<std::string> methods = {method_uri};
+  if (agreement) {
+    // The nested context that reads the AgreementMethod inherits this list:
+    // ECDH-ES, ConcatKDF and its digests, and nothing else.
+    methods.insert(methods.end(), {"http://www.w3.org/2009/xmlenc11#ECDH-ES", "http://www.w3.org/2009/xmlenc11#ConcatKDF",
+                                   "http://www.w3.org/2001/04/xmlenc#sha256", "http://www.w3.org/2001/04/xmldsig-more#sha384",
+                                   "http://www.w3.org/2001/04/xmlenc#sha512"});
+    // The key comes from the AgreementMethod's OriginatorKeyInfo, an
+    // ECKeyValue in a KeyValue, the one the caller validated, and from no
+    // other kind of KeyInfo content (no X509Data, KeyName or retrieval).
+    xmlSecPtrListPtr data = &ctx->keyInfoReadCtx.enabledKeyData;
+    if (xmlSecPtrListAdd(data, const_cast<void*>(static_cast<const void*>(xmlSecKeyDataAgreementMethodId))) < 0 ||
+        xmlSecPtrListAdd(data, const_cast<void*>(static_cast<const void*>(xmlSecKeyDataValueId))) < 0 ||
+        xmlSecPtrListAdd(data, const_cast<void*>(static_cast<const void*>(xmlSecOpenSSLKeyDataEcId))) < 0)
+      return false;
+  }
+  if (!allow(&ctx->transformCtx.enabledTransforms, methods)) return false;
   if (!agreement) {
     Key own = key_of(pkey);
     if (!own) return false;

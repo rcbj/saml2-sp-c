@@ -258,7 +258,9 @@ set(CRYPTO_TABLE_CASES
   TestEveryAlgorithmHasOneRow
   TestEveryIyaRowNamesWhatItWaitsFor
   TestStandardAndIyaRowsRunInParallel
-  TestNonCanonicalBase64urlIsRefused)
+  TestNonCanonicalBase64urlIsRefused
+  TestXmlProviderRefusesAKeyItCannotUse
+  TestSignatureMethodWithAChildIsRefused)
 foreach(name ${CRYPTO_TABLE_CASES})
   add_test(NAME ${name} COMMAND crypto_table_tests ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 300)

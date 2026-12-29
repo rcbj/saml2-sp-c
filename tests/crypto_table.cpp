@@ -12,6 +12,7 @@
 #include "sig_vectors_lib.hpp"
 #include "vector_json.hpp"
 #include "xmlenc.hpp"
+#include "xmlsec_std.hpp"
 
 #include <condition_variable>
 #include <functional>
@@ -197,7 +198,8 @@ void TestNonCanonicalBase64urlIsRefused() {
   int standard = 0;
   int iya = 0;
   for (const auto& v : all) {
-    if (v.kind != "jws" || v.expect != "valid" || !v.variant.empty()) continue;
+    // HMAC is refused on a Security Event Token whatever its encoding.
+    if (v.kind != "jws" || v.expect != "valid" || !v.variant.empty() || v.alg.rfind("HS", 0) == 0) continue;
     std::string token = v.body.str("token");
     std::string jwks = v.body.get("jwks")->raw;
     check(verify_set(token, jwks).ok, v.file + ": the canonical token does not verify");
@@ -233,11 +235,75 @@ void TestNonCanonicalBase64urlIsRefused() {
   check(iya > 0, "no Iya JWS row was tried with a non-canonical segment");
 }
 
+// The standard XML provider, handed a key it cannot use, refuses: verify
+// says false and sign throws, with no context freed twice.
+void TestXmlProviderRefusesAKeyItCannotUse() {
+  std::vector<vectors::Vector> all = vectors::load_all(SIG_VECTORS_DIR);
+  const vectors::Vector* rsa = nullptr;
+  for (const auto& v : all)
+    if (v.kind == "xml" && v.alg == "rsa-sha256" && v.expect == "valid" && v.variant.empty()) rsa = &v;
+  check(rsa != nullptr, "no rsa-sha256 XML vector");
+  if (!rsa) return;
+  std::string text = rsa->body.str("assertion_xml");
+  if (text.empty()) text = rsa->body.str("response_xml");
+  saml::XmlDoc doc = saml::parse_xml(text, "the vector");
+  xmlNodePtr root = xmlDocGetRootElement(doc.doc);
+  xmlNodePtr sig = nullptr;
+  for (xmlNodePtr c = root ? root->children : nullptr; c; c = c->next)
+    if (c->type == XML_ELEMENT_NODE && std::string(reinterpret_cast<const char*>(c->name)) == "Signature") sig = c;
+  check(sig != nullptr, "the vector has no Signature");
+  if (!sig) return;
+  xmlChar* id = xmlGetProp(root, BAD_CAST "ID");
+  saml::xmlsec_std::SignatureProfile profile;
+  profile.id = id ? reinterpret_cast<const char*>(id) : "";
+  xmlFree(id);
+  profile.canonicalization = "http://www.w3.org/2001/10/xml-exc-c14n#";
+  profile.signature_method = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256";
+  profile.digest_method = "http://www.w3.org/2001/04/xmlenc#sha256";
+  profile.transforms = {"http://www.w3.org/2000/09/xmldsig#enveloped-signature", "http://www.w3.org/2001/10/xml-exc-c14n#"};
+  EVP_PKEY* empty = EVP_PKEY_new();
+  for (int round = 0; round < 3; round++) {
+    check(!saml::xmlsec_std::verify(root, sig, empty, profile), "verify accepted a key with no value");
+    bool threw = false;
+    try {
+      saml::xmlsec_std::sign(root, sig, empty, profile);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    check(threw, "sign did not refuse a key with no value");
+  }
+  EVP_PKEY_free(empty);
+}
+
+// Post-quantum XML signatures require the empty context: a SignatureMethod
+// with any element child is refused, before any provider sees it.
+void TestSignatureMethodWithAChildIsRefused() {
+  std::vector<vectors::Vector> all = vectors::load_all(SIG_VECTORS_DIR);
+  int tried = 0;
+  for (const auto& v : all) {
+    if (v.kind != "xml" || v.expect != "valid" || !v.variant.empty()) continue;
+    std::string xml = v.body.str("assertion_xml");
+    if (xml.empty()) xml = v.body.str("response_xml");
+    std::string uri = v.body.str("method_uri");
+    std::string bare = "<ds:SignatureMethod Algorithm=\"" + uri + "\"/>";
+    size_t at = xml.find(bare);
+    if (at == std::string::npos) continue;
+    check(verify_xml(xml, v.body.str("certificate_pem")).ok, v.file + ": the vector does not verify");
+    std::string with = "<ds:SignatureMethod Algorithm=\"" + uri + "\"><ds:SignatureContext>AQID</ds:SignatureContext></ds:SignatureMethod>";
+    Outcome got = verify_xml(xml.substr(0, at) + with + xml.substr(at + bare.size()), v.body.str("certificate_pem"));
+    check(!got.ok, v.file + ": a SignatureMethod with a child verified");
+    tried++;
+  }
+  check(tried > 0, "no XML vector was tried with a SignatureMethod child");
+}
+
 const std::map<std::string, std::function<void()>> kTests = {
     {"TestEveryAlgorithmHasOneRow", TestEveryAlgorithmHasOneRow},
     {"TestEveryIyaRowNamesWhatItWaitsFor", TestEveryIyaRowNamesWhatItWaitsFor},
     {"TestStandardAndIyaRowsRunInParallel", TestStandardAndIyaRowsRunInParallel},
     {"TestNonCanonicalBase64urlIsRefused", TestNonCanonicalBase64urlIsRefused},
+    {"TestXmlProviderRefusesAKeyItCannotUse", TestXmlProviderRefusesAKeyItCannotUse},
+    {"TestSignatureMethodWithAChildIsRefused", TestSignatureMethodWithAChildIsRefused},
 };
 
 }  // namespace
