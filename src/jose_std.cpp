@@ -17,11 +17,22 @@ struct CheckerFree {
   void operator()(jwt_checker_t* checker) const { jwt_checker_free(checker); }
 };
 
+// Canonical unpadded base64url (RFC 7515 section 2): the alphabet only, no
+// length that leaves one character over, and zero unused trailing bits, so
+// each value has exactly one spelling. libjwt is handed only such text.
 bool b64url_text(const std::string& text) {
+  if (text.size() % 4 == 1) return false;
+  int last = 0;
   for (char c : text) {
-    bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
-    if (!ok) return false;
+    if (c >= 'A' && c <= 'Z') last = c - 'A';
+    else if (c >= 'a' && c <= 'z') last = c - 'a' + 26;
+    else if (c >= '0' && c <= '9') last = c - '0' + 52;
+    else if (c == '-') last = 62;
+    else if (c == '_') last = 63;
+    else return false;
   }
+  if (text.size() % 4 == 2) return (last & 0x0F) == 0;
+  if (text.size() % 4 == 3) return (last & 0x03) == 0;
   return true;
 }
 

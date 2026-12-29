@@ -257,7 +257,8 @@ target_link_libraries(crypto_table_tests PRIVATE iya_saml OpenSSL::Crypto Thread
 set(CRYPTO_TABLE_CASES
   TestEveryAlgorithmHasOneRow
   TestEveryIyaRowNamesWhatItWaitsFor
-  TestStandardAndIyaRowsRunInParallel)
+  TestStandardAndIyaRowsRunInParallel
+  TestNonCanonicalBase64urlIsRefused)
 foreach(name ${CRYPTO_TABLE_CASES})
   add_test(NAME ${name} COMMAND crypto_table_tests ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 300)

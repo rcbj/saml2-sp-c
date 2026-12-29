@@ -174,10 +174,70 @@ void TestStandardAndIyaRowsRunInParallel() {
   for (auto& thread : pool) thread.join();
 }
 
+// base64url segments are decoded strictly (RFC 7515 section 2): a last
+// character whose unused low bits are not zero spells the same octets as the
+// canonical one, and is refused. Every valid JWS vector, Standard and Iya rows
+// both, in its header, payload and signature, and in the JWK members x and n.
+const std::string kB64url = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+// The same text with its last character's unused bits set, or "" when the
+// length leaves no unused bits.
+std::string non_canonical(const std::string& text) {
+  size_t rest = text.size() % 4;
+  if (text.empty() || (rest != 2 && rest != 3)) return "";
+  size_t v = kB64url.find(text.back());
+  if (v == std::string::npos) return "";
+  std::string out = text;
+  out.back() = kB64url[v | 1];
+  return out;
+}
+
+void TestNonCanonicalBase64urlIsRefused() {
+  std::vector<vectors::Vector> all = vectors::load_all(SIG_VECTORS_DIR);
+  int standard = 0;
+  int iya = 0;
+  for (const auto& v : all) {
+    if (v.kind != "jws" || v.expect != "valid" || !v.variant.empty()) continue;
+    std::string token = v.body.str("token");
+    std::string jwks = v.body.get("jwks")->raw;
+    check(verify_set(token, jwks).ok, v.file + ": the canonical token does not verify");
+    std::vector<std::string> parts;
+    size_t start = 0;
+    for (size_t dot; (dot = token.find('.', start)) != std::string::npos; start = dot + 1) parts.push_back(token.substr(start, dot - start));
+    parts.push_back(token.substr(start));
+    if (parts.size() != 3) continue;
+    bool tried = false;
+    for (size_t i = 0; i < 3; i++) {
+      std::string bent = non_canonical(parts[i]);
+      if (bent.empty()) continue;
+      std::vector<std::string> copy = parts;
+      copy[i] = bent;
+      Outcome got = verify_set(copy[0] + "." + copy[1] + "." + copy[2], jwks);
+      check(!got.ok, v.file + ": segment " + std::to_string(i) + " with a non-canonical last character verified");
+      tried = true;
+    }
+    for (const char* member : {"\"x\":\"", "\"n\":\""}) {
+      size_t at = jwks.find(member);
+      if (at == std::string::npos) continue;
+      at += std::string(member).size();
+      size_t end = jwks.find('"', at);
+      std::string bent = end == std::string::npos ? "" : non_canonical(jwks.substr(at, end - at));
+      if (bent.empty()) continue;
+      Outcome got = verify_set(token, jwks.substr(0, at) + bent + jwks.substr(end));
+      check(!got.ok, v.file + ": a JWK member with a non-canonical last character verified");
+      tried = true;
+    }
+    if (tried) (crypto::is_standard(crypto::Family::JwsVerify, v.alg) ? standard : iya)++;
+  }
+  check(standard > 0, "no Standard JWS row was tried with a non-canonical segment");
+  check(iya > 0, "no Iya JWS row was tried with a non-canonical segment");
+}
+
 const std::map<std::string, std::function<void()>> kTests = {
     {"TestEveryAlgorithmHasOneRow", TestEveryAlgorithmHasOneRow},
     {"TestEveryIyaRowNamesWhatItWaitsFor", TestEveryIyaRowNamesWhatItWaitsFor},
     {"TestStandardAndIyaRowsRunInParallel", TestStandardAndIyaRowsRunInParallel},
+    {"TestNonCanonicalBase64urlIsRefused", TestNonCanonicalBase64urlIsRefused},
 };
 
 }  // namespace

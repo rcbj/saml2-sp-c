@@ -108,6 +108,29 @@ bool allow(xmlSecPtrListPtr list, const std::vector<std::string>& uris) {
 // The element's ID attribute, registered as an ID of its document so the
 // same-document Reference resolves to it. Refused when the ID already names
 // another attribute: the reference would then resolve somewhere else.
+// Whether some element of the document other than `element` carries `id` as
+// an ID, Id, AssertionID or xml:id attribute. A reference to an ID that two
+// elements carry is refused whichever of them it would resolve to.
+bool id_elsewhere(xmlNodePtr node, xmlNodePtr element, const std::string& id) {
+  for (; node; node = node->next) {
+    if (node->type != XML_ELEMENT_NODE) continue;
+    if (node != element) {
+      for (xmlAttrPtr a = node->properties; a; a = a->next) {
+        std::string name = reinterpret_cast<const char*>(a->name);
+        if (name != "ID" && name != "Id" && name != "AssertionID" && name != "id") continue;
+        if (name == "id" && !(a->ns && a->ns->href && std::string(reinterpret_cast<const char*>(a->ns->href)) == "http://www.w3.org/XML/1998/namespace"))
+          continue;
+        xmlChar* value = xmlNodeListGetString(node->doc, a->children, 1);
+        bool same = value && id == reinterpret_cast<const char*>(value);
+        xmlFree(value);
+        if (same) return true;
+      }
+    }
+    if (id_elsewhere(node->children, element, id)) return true;
+  }
+  return false;
+}
+
 bool register_id(xmlNodePtr element, const std::string& id) {
   if (!element || !element->doc || id.empty()) return false;
   xmlAttrPtr attr = xmlHasProp(element, BAD_CAST "ID");
@@ -116,6 +139,7 @@ bool register_id(xmlNodePtr element, const std::string& id) {
   bool same = value && id == reinterpret_cast<const char*>(value);
   xmlFree(value);
   if (!same) return false;
+  if (id_elsewhere(xmlDocGetRootElement(element->doc), element, id)) return false;
   xmlAttrPtr registered = xmlGetID(element->doc, BAD_CAST id.c_str());
   if (registered) return registered == attr;
   return xmlAddID(nullptr, element->doc, BAD_CAST id.c_str(), attr) != nullptr;
