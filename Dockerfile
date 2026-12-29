@@ -9,9 +9,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # release archives and checked against these SHA-256 sums before anything is
 # unpacked: trixie packages libjwt 1.17 and xmlsec1 1.2.41, and this library needs
 # libjwt 3.8.0 (JWS) and xmlsec1 1.3.14 (XML Signature and XML Encryption 1.1 with
-# ECDH-ES and ML-DSA). The xmlsec1 sum is that of the archive whose detached
-# signature (xmlsec1-1.3.14.sig) verifies under Aleksey Sanin's key
-# 00FD D6A7 DFB8 1C88 F34B 9BF0 E63E CDEF 9E1D 829E; libjwt's is the one GitHub
+# ECDH-ES and ML-DSA). Both come from the projects' GitHub releases. The xmlsec1
+# sum is that of the archive whose detached signature (xmlsec1-1.3.14.sig)
+# verifies under Aleksey Sanin's key 00FD D6A7 DFB8 1C88 F34B 9BF0 E63E CDEF
+# 9E1D 829E, the same archive aleksey.com serves; libjwt's is the one GitHub
 # publishes for the v3.8.0 release asset. Both install under /usr/local.
 ARG LIBJWT_VERSION=3.8.0
 ARG LIBJWT_SHA256=47997a95451017efc17fe7ae1b348fc1afda125eb228bbb6d1c2ee8248ec8c28
@@ -23,13 +24,13 @@ RUN set -eu; cd /tmp \
  && mkdir libjwt && tar -xJf libjwt.tar.xz -C libjwt --strip-components=1 \
  && cmake -S libjwt -B libjwt/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr/local \
       -DWITH_OPENSSL=ON -DWITH_GNUTLS=OFF -DWITH_MBEDTLS=OFF -DWITH_LIBCURL=OFF -DWITH_TESTS=OFF -DWITH_ML_DSA=OFF \
-      -DCMAKE_POSITION_INDEPENDENT_CODE=ON >/dev/null \
- && cmake --build libjwt/build -j >/dev/null && cmake --install libjwt/build >/dev/null \
- && curl -fsSLo xmlsec.tar.gz "https://www.aleksey.com/xmlsec/download/xmlsec1-${XMLSEC_VERSION}.tar.gz" \
+      -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+ && cmake --build libjwt/build -j >/dev/null && cmake --install libjwt/build \
+ && curl -fsSLo xmlsec.tar.gz "https://github.com/lsh123/xmlsec/releases/download/${XMLSEC_VERSION}/xmlsec1-${XMLSEC_VERSION}.tar.gz" \
  && echo "${XMLSEC_SHA256}  xmlsec.tar.gz" | sha256sum -c - \
  && mkdir xmlsec && tar -xzf xmlsec.tar.gz -C xmlsec --strip-components=1 \
  && cd xmlsec && ./configure --prefix=/usr/local --with-openssl --without-nss --without-gnutls --without-gcrypt \
-      --without-libxslt --disable-crypto-dl --disable-apps-crypto-dl --disable-apps --enable-static=no >/dev/null \
+      --without-libxslt --disable-crypto-dl --disable-apps-crypto-dl --disable-apps --enable-static=no \
  && make -j"$(nproc)" >/dev/null && make install >/dev/null && cd /tmp \
  && ldconfig && rm -rf /tmp/libjwt* /tmp/xmlsec* \
  && pkg-config --atleast-version="${LIBJWT_VERSION}" libjwt && pkg-config --atleast-version="${XMLSEC_VERSION}" xmlsec1-openssl
@@ -70,11 +71,11 @@ RUN cmake -S . -B build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_SAML_PEP=OFF \
  && test ! -e build-nopep/_deps/iya_pep-src \
  && grep -q "define IYA_SAML_PEP 0" build-nopep/include/iya/saml_build.h \
  && ctest --test-dir build-nopep --output-on-failure \
- && cmake --install build-nopep --prefix /tmp/pkg-nopep >/dev/null \
+ && cmake --install build-nopep --prefix /tmp/pkg-nopep \
  && test -z "$(find /tmp/pkg-nopep -name 'libiya_pep*' -o -name 'iya_pepConfig.cmake')" \
  && cmake -S tests/package -B /tmp/consumer-nopep -DCMAKE_PREFIX_PATH=/tmp/pkg-nopep \
-      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" >/dev/null \
- && cmake --build /tmp/consumer-nopep >/dev/null \
+      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" \
+ && cmake --build /tmp/consumer-nopep \
  && /tmp/consumer-nopep/consumer
 
 FROM debian:trixie-slim
