@@ -394,6 +394,39 @@ const char* xml_pq_name(const std::string& method_uri) {
   return nullptr;
 }
 
+// This library's key rules for a JWK handed to the standard library, the ones
+// its own key import held before: RSA of 2048 bits or more with an odd public
+// exponent other than 1, EC coordinates of the curve's length, OKP keys of
+// the curve's length, every member canonical base64url. The curve check of
+// the point is the standard library's import.
+bool jwk_meets_rules(const Jwk& key) {
+  Bytes a;
+  Bytes b;
+  if (key.kty == "RSA") {
+    if (!b64url(key.n, a) || !b64url(key.e, b) || a.empty() || b.empty()) return false;
+    size_t lead = 0;
+    while (lead < a.size() && a[lead] == 0) lead++;
+    if (lead == a.size()) return false;
+    size_t bits = (a.size() - lead - 1) * 8;
+    for (unsigned char top = a[lead]; top; top >>= 1) bits++;
+    bool e_one = true;
+    for (size_t i = 0; i + 1 < b.size(); i++)
+      if (b[i] != 0) e_one = false;
+    if (b.back() != 1) e_one = false;
+    return bits >= 2048 && (b.back() & 1) == 1 && !e_one;
+  }
+  if (key.kty == "EC") {
+    const Curve* curve = curve_named(key.crv);
+    if (!curve || !b64url(key.x, a) || !b64url(key.y, b)) return false;
+    return a.size() == static_cast<size_t>(curve->field) && b.size() == static_cast<size_t>(curve->field);
+  }
+  if (key.kty == "OKP") {
+    if (!b64url(key.x, a)) return false;
+    return (key.crv == "Ed25519" && a.size() == 32) || (key.crv == "Ed448" && a.size() == 57);
+  }
+  return false;
+}
+
 }  // namespace
 
 std::string openssl_runtime() { return OpenSSL_version(OPENSSL_VERSION); }
@@ -439,6 +472,7 @@ bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signi
   // the same for both.
   if (crypto::is_standard(crypto::Family::JwsVerify, alg)) {
     if (alg == "ES256K") require_curve(*curve_named("secp256k1"), alg);
+    if (!jwk_meets_rules(key)) return false;
     return jose_std::verify(alg, key, signing_input, sig, sig_len);
   }
   const auto* data = reinterpret_cast<const unsigned char*>(signing_input.data());
