@@ -818,6 +818,29 @@ void tc_index_lifetimes() {
   index.add(record);
   std::this_thread::sleep_for(std::chrono::milliseconds(600));
   expect(index.contains("L-1"), "a huge lifetime is clamped, not overflowed");
+  bool refused = false;
+  try {
+    index.set_lifetimes(std::chrono::seconds(-1), std::chrono::seconds(0));
+  } catch (const iya::saml::Failure&) {
+    refused = true;
+  }
+  expect(refused && index.contains("L-1"), "a negative lifetime is refused and changes nothing");
+  // An expired row of an IdP session names nobody: it adds no one's sessions.
+  iya::saml::SessionIndex other(1000);
+  iya::saml::SessionRecord old_row;
+  old_row.local_id = "O-old";
+  old_row.person = "urn:uuid:olga";
+  old_row.idp_session = "IDP-O";
+  other.add(old_row);
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(0));
+  iya::saml::SessionRecord fresh;
+  fresh.local_id = "O-new";
+  fresh.person = "urn:uuid:olga";
+  other.add(fresh);
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  expect(other.by_account_of_idp_session("IDP-O").empty(), "an expired row adds no one's sessions");
 }
 
 void tc_redaction() {

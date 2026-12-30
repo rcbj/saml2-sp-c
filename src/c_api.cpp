@@ -560,8 +560,13 @@ void iya_saml_receiver_end_on(iya_saml_receiver* receiver, const char* event_typ
 void iya_saml_receiver_set_session_lifetimes(iya_saml_receiver* receiver, long idle_timeout_sec,
                                              long absolute_lifetime_sec) {
   if (!receiver) return;
-  reinterpret_cast<ReceiverBox*>(receiver)->receiver->sessions().set_lifetimes(
-      std::chrono::seconds(idle_timeout_sec), std::chrono::seconds(absolute_lifetime_sec));
+  try {
+    reinterpret_cast<ReceiverBox*>(receiver)->receiver->sessions().set_lifetimes(
+        std::chrono::seconds(idle_timeout_sec), std::chrono::seconds(absolute_lifetime_sec));
+  } catch (const std::exception& ex) {
+    // A negative lifetime is refused and changes nothing.
+    std::fprintf(stderr, "saml: error: iya_saml_receiver_set_session_lifetimes: %s\n", ex.what());
+  }
 }
 
 int iya_saml_harden_process(unsigned flags, iya_saml_error* err) {

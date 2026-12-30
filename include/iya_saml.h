@@ -151,7 +151,8 @@ int iya_saml_receiver_sessions_for_person(const iya_saml_receiver* receiver, con
    iya_saml_receiver_end_on: whether event_type also ends the sessions it
    names (1) or not (0), beyond the defaults; call it before start.
    iya_saml_receiver_set_session_lifetimes: idle timeout and absolute lifetime
-   in seconds (defaults 0, off, and 2592000; 0 turns one off).
+   in seconds (defaults 0, off, and 2592000; 0 turns one off; a negative
+   value is refused with a log line and changes nothing).
    iya_saml_harden_process: IYA_SAML_HARDEN_NO_DUMPS is
    prctl(PR_SET_DUMPABLE, 0), IYA_SAML_HARDEN_NO_CORE_FILES is
    setrlimit(RLIMIT_CORE, 0), IYA_SAML_HARDEN_LOCK_KEYS holds every cache key

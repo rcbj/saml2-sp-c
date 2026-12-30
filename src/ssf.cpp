@@ -319,6 +319,8 @@ SessionIndex::SessionIndex(int max_entries) : impl_(std::make_unique<Impl>()) {
 SessionIndex::~SessionIndex() = default;
 
 void SessionIndex::set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime) {
+  if (idle_timeout.count() < 0 || absolute_lifetime.count() < 0)
+    throw Failure("config", "a session lifetime must not be negative (0 turns it off)");
   std::lock_guard<std::mutex> lock(impl_->mu);
   // Seconds to milliseconds, clamped so a huge value cannot overflow: past
   // the clamp (about 292 million years) it is as good as off.
@@ -388,8 +390,10 @@ std::vector<std::string> SessionIndex::by_account_of_idp_session(const std::stri
   auto of_session = [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); };
   std::vector<std::string> people;
   std::vector<std::string> mails;
+  auto now = unix_ms(std::chrono::system_clock::now());
   for (const auto& row : impl_->sessions) {
-    if (!of_session(row.second)) continue;
+    // A row past its lifetime names nobody, so it adds no one's sessions.
+    if (!impl_->live(row.second, now) || !of_session(row.second)) continue;
     if (!row.second.person.empty()) people.push_back(row.second.person);
     else if (!row.second.email.empty()) mails.push_back(row.second.email);
   }
@@ -945,12 +949,16 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
           forget(receiver, local_id);
         } catch (const std::exception& ex) {
           log_line(receiver, "error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+        } catch (...) {
+          log_line(receiver, "error", "ssf: forgetting a tracked session failed");
         }
       }
       try {
         if (receiver.on_end) receiver.on_end(sessions, event);
       } catch (const std::exception& ex) {
         log_line(receiver, "error", "ssf: onEndSessions threw for " + field.first + " (SET " + jti + " is still acknowledged): " + ex.what());
+      } catch (...) {
+        log_line(receiver, "error", "ssf: onEndSessions threw for " + field.first + " (SET " + jti + " is still acknowledged)");
       }
     }
     std::vector<std::function<void(SignalEvent&)>> handlers;
@@ -966,6 +974,8 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
         handler(event);
       } catch (const std::exception& ex) {
         log_line(receiver, "error", "ssf: a handler for " + field.first + " threw (SET " + jti + " is still acknowledged): " + ex.what());
+      } catch (...) {
+        log_line(receiver, "error", "ssf: a handler for " + field.first + " threw (SET " + jti + " is still acknowledged)");
       }
     }
   }
@@ -1040,6 +1050,11 @@ bool poll_now(ReceiverImpl& receiver) {
         std::string kind = "invalid_request";
         if (const auto* failure = dynamic_cast<const Failure*>(&ex); failure && failure->kind == "signature") kind = "invalid_key";
         Json err = jobj({{"err", jstr(kind)}, {"description", jstr(ex.what())}});
+        std::lock_guard<std::mutex> lock(receiver.mu);
+        receiver.errs[field.first] = std::move(err);
+      } catch (...) {
+        log_line(receiver, "warn", std::string("ssf: SET ") + field.first + " refused: an unexpected error");
+        Json err = jobj({{"err", jstr("invalid_request")}, {"description", jstr("the receiver could not handle the SET")}});
         std::lock_guard<std::mutex> lock(receiver.mu);
         receiver.errs[field.first] = std::move(err);
       }
