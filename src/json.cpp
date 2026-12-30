@@ -13,7 +13,7 @@ namespace {
 
 class Parser {
  public:
-  explicit Parser(const std::string& text) : text_(text) {}
+  Parser(const std::string& text, bool unique_names) : text_(text), unique_names_(unique_names) {}
 
   Json parse() {
     skip();
@@ -27,6 +27,9 @@ class Parser {
   const std::string& text_;
   size_t i_ = 0;
   int depth_ = 0;
+  // A JOSE header or claim set (parse_jose_json) refuses a member named
+  // twice. Configuration keeps its existing reading, the later member wins.
+  bool unique_names_ = false;
 
   // JSON nesting is limited to 64 levels: deeper text is refused rather
   // than recursed into.
@@ -83,12 +86,18 @@ class Parser {
       skip();
       if (get() != ':') throw Failure("config", "the configuration cannot be read as JSON: expected colon");
       Json value = parse_value();
-      // A member named twice is refused (RFC 7515 section 5.2, RFC 7519
-      // section 4): no reader of the same text may see a different value.
-      for (const auto& field : out.fields) {
-        if (field.first == key) throw Failure("config", "the configuration cannot be read as JSON: a member is named twice");
+      // In a JOSE header or claim set a member named twice is refused (RFC
+      // 7515 section 5.2, RFC 7519 section 4), so no reader of the same text
+      // can see a different value.
+      bool replaced = false;
+      for (auto& field : out.fields) {
+        if (field.first != key) continue;
+        if (unique_names_) throw Failure("config", "the configuration cannot be read as JSON: a member is named twice");
+        field.second = std::move(value);
+        replaced = true;
+        break;
       }
-      out.fields.emplace_back(std::move(key), std::move(value));
+      if (!replaced) out.fields.emplace_back(std::move(key), std::move(value));
       skip();
       char c = get();
       if (c == '}') break;
@@ -358,7 +367,9 @@ std::string Json::str_or(const std::string& key) const {
   return value->text;
 }
 
-Json parse_json(const std::string& text) { return Parser(text).parse(); }
+Json parse_json(const std::string& text) { return Parser(text, false).parse(); }
+
+Json parse_jose_json(const std::string& text) { return Parser(text, true).parse(); }
 
 std::string json_dump(const Json& value) {
   std::string out;

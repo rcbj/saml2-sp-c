@@ -327,8 +327,8 @@ std::string verify_compact_jws(const std::string& token, const std::vector<Json>
   std::string header_raw = b64url_decode(parts[0], "header");
   std::string payload_raw = b64url_decode(parts[1], "payload");
   try {
-    header_out = parse_json(header_raw);
-    payload_out = parse_json(payload_raw);
+    header_out = parse_jose_json(header_raw);
+    payload_out = parse_jose_json(payload_raw);
   } catch (const Failure& failure) {
     throw Failure("signature", std::string("the SET's header or payload is not JSON: ") + failure.what());
   }

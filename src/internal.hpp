@@ -75,6 +75,8 @@ struct Json {
 };
 
 Json parse_json(const std::string& text);
+// parse_json for a JOSE header or claim set: a member named twice is refused.
+Json parse_jose_json(const std::string& text);
 std::string json_dump(const Json& value);
 
 struct OwnedKey {
