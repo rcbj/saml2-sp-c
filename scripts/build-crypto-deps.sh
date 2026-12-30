@@ -15,7 +15,10 @@
 # of the system's, so that this library, these dependencies and the
 # application link one OpenSSL. A Conan build sets it to the package folder
 # of the openssl/[>=3.5 <4] requirement the recipe resolves
-# (`conan cache path openssl/<version>:<package_id>`).
+# (`conan cache path openssl/<version>:<package_id>`). libjwt and xmlsec1
+# then carry an rpath to that OpenSSL's library directory. The application
+# that links them needs its own rpath, or LD_LIBRARY_PATH (DYLD_LIBRARY_PATH
+# on macOS), to find the same OpenSSL.
 #
 # then let CMake find them: PKG_CONFIG_PATH=<prefix>/lib/pkgconfig. The
 # Dockerfile runs this script; a distribution that packages libjwt >= 3.8.0
@@ -37,10 +40,18 @@ JOBS="${JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 2)}"
 # sha256sum on Linux, shasum on macOS; both read the same check line.
 if command -v sha256sum >/dev/null 2>&1; then SHA256SUM="sha256sum"; else SHA256SUM="shasum -a 256"; fi
 OPENSSL_CMAKE=""
+OPENSSL_RPATH=""
 OPENSSL_CONFIGURE="--with-openssl"
 if [ -n "${OPENSSL_PREFIX:-}" ]; then
   [ -d "$OPENSSL_PREFIX/include/openssl" ] || { echo "build-crypto-deps.sh: no OpenSSL headers in $OPENSSL_PREFIX" >&2; exit 1; }
   OPENSSL_CMAKE="-DOPENSSL_ROOT_DIR=$OPENSSL_PREFIX"
+  # The built libraries find that OpenSSL at run time through an rpath, so
+  # neither LD_LIBRARY_PATH nor DYLD_LIBRARY_PATH is needed.
+  OPENSSL_LIBDIR="$OPENSSL_PREFIX/lib"
+  [ -d "$OPENSSL_PREFIX/lib64" ] && OPENSSL_LIBDIR="$OPENSSL_PREFIX/lib64"
+  OPENSSL_RPATH="-DCMAKE_INSTALL_RPATH=$OPENSSL_LIBDIR"
+  LDFLAGS="-Wl,-rpath,$OPENSSL_LIBDIR${LDFLAGS:+ $LDFLAGS}"
+  export LDFLAGS
   OPENSSL_CONFIGURE="--with-openssl=$OPENSSL_PREFIX"
   PKG_CONFIG_PATH="$OPENSSL_PREFIX/lib/pkgconfig:$OPENSSL_PREFIX/lib64/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
   export PKG_CONFIG_PATH
@@ -59,7 +70,7 @@ tar -xzf xmlsec.tar.gz -C xmlsec --strip-components=1
 # library's own code until it is not (src/crypto_table.cpp).
 cmake -S libjwt -B libjwt/build -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DWITH_OPENSSL=ON -DWITH_GNUTLS=OFF -DWITH_MBEDTLS=OFF -DWITH_LIBCURL=OFF -DWITH_TESTS=OFF -DWITH_ML_DSA=OFF \
-  -DCMAKE_POSITION_INDEPENDENT_CODE=ON $OPENSSL_CMAKE
+  -DCMAKE_POSITION_INDEPENDENT_CODE=ON ${OPENSSL_CMAKE:+"$OPENSSL_CMAKE"} ${OPENSSL_RPATH:+"$OPENSSL_RPATH"}
 cmake --build libjwt/build -j "$JOBS"
 cmake --install libjwt/build
 (cd xmlsec && ./configure --prefix="$PREFIX" "$OPENSSL_CONFIGURE" --without-nss --without-gnutls --without-gcrypt \

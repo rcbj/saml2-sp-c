@@ -313,6 +313,8 @@ SessionRecord tracked_from(const std::string& local_id, const SamlLogin& login, 
 }
 
 std::string verify_compact_jws(const std::string& token, const std::vector<Json>& keys, Json& header_out, Json& payload_out) {
+  // A token over 1 MiB is refused before anything in it is decoded or parsed.
+  if (token.size() > (static_cast<size_t>(1) << 20)) throw Failure("signature", "the SET is longer than 1 MiB");
   std::vector<std::string> parts;
   size_t start = 0;
   for (size_t i = 0; i <= token.size(); i++) {

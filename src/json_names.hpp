@@ -7,8 +7,10 @@
 // strictly). libjwt refuses one on the standard rows; this is the same
 // refusal on every row, run over the header and the payload before either
 // provider is asked. Names are compared after their escapes are decoded, so
-// "a" and "\u0061" are the same name. A text that is not well-formed JSON
-// answers false here and is refused by the library's own parser.
+// "a" and "\u0061" are the same name. A text this scan cannot read (not
+// well-formed, nested more than 64 levels, an unpaired surrogate) answers
+// true, so it is refused. The library's own parser refuses a member named
+// twice as well; this check runs over the raw text so that both agree.
 
 #pragma once
 
@@ -88,16 +90,16 @@ inline bool string(Scan& sc, std::string& out) {
         int hi = hex4(sc);
         if (hi < 0) return false;
         unsigned long cp = static_cast<unsigned long>(hi);
-        if (hi >= 0xD800 && hi <= 0xDBFF && sc.i + 6 <= sc.s.size() && sc.s[sc.i] == '\\' && sc.s[sc.i + 1] == 'u') {
+        // A surrogate pair is one code point; a surrogate on its own is not
+        // a character, and the text is refused.
+        if (hi >= 0xD800 && hi <= 0xDBFF) {
+          if (sc.i + 6 > sc.s.size() || sc.s[sc.i] != '\\' || sc.s[sc.i + 1] != 'u') return false;
           sc.i += 2;
           int lo = hex4(sc);
-          if (lo < 0) return false;
-          if (lo >= 0xDC00 && lo <= 0xDFFF) {
-            cp = 0x10000 + ((static_cast<unsigned long>(hi) - 0xD800) << 10) + (static_cast<unsigned long>(lo) - 0xDC00);
-          } else {
-            utf8(out, cp);
-            cp = static_cast<unsigned long>(lo);
-          }
+          if (lo < 0xDC00 || lo > 0xDFFF) return false;
+          cp = 0x10000 + ((static_cast<unsigned long>(hi) - 0xD800) << 10) + (static_cast<unsigned long>(lo) - 0xDC00);
+        } else if (hi >= 0xDC00 && hi <= 0xDFFF) {
+          return false;
         }
         utf8(out, cp);
         break;
@@ -198,7 +200,9 @@ inline void value(Scan& sc, int depth) {
 inline bool has_duplicate(const std::string& text) {
   detail::Scan sc{text};
   detail::value(sc, 0);
-  return sc.dup;
+  // Fails closed: text this scan cannot read is treated as a duplicate, so
+  // the caller refuses it whatever its own parser makes of it.
+  return sc.dup || sc.bad;
 }
 
 }  // namespace iya::saml::json_names

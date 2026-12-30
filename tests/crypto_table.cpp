@@ -277,7 +277,43 @@ void TestDuplicateMemberNameIsRefused() {
     std::string twice = std::string("{\"alg\":\"") + alg + "\",\"kid\":\"forge\",\"kid\":\"forge\"}";
     check(!verify_set(jws_forge::sign(alg, key, twice, payload), key.jwks).ok,
           std::string(alg) + ": a header naming kid twice verified");
+    if (std::string(alg) == "ML-DSA-44") {
+      std::string deep;
+      for (int i = 0; i < 70; i++) deep += "{\"a\":";
+      deep += "{\"jti\":1,\"jti\":2}";
+      for (int i = 0; i < 70; i++) deep += "}";
+      for (const std::string& bad : {std::string("\v{\"jti\":\"one\",\"jti\":\"two\"}"),
+                                     std::string("{\"jti\":\"one\",\f\"jti\":\"two\"}"),
+                                     std::string("{\"jti\":\"one\",\"jti\":\"\\ud800\"}"),
+                                     std::string("{\"x\":\"\\udc00\",\"jti\":\"one\",\"jti\":\"two\"}"), deep}) {
+        check(!verify_set(jws_forge::sign(alg, key, header, bad), key.jwks).ok,
+              std::string(alg) + ": a payload naming a member twice verified: " + bad.substr(0, 60));
+      }
+      std::string spaced = "{\"iss\":\"https://forge.example\",\t\"jti\":\"one\"}\r\n";
+      Outcome ws = verify_set(jws_forge::sign(alg, key, header, spaced), key.jwks);
+      check(ws.ok, std::string(alg) + ": a payload with RFC 8259 whitespace does not verify: " + ws.message);
+    }
   }
+}
+
+// JSON nesting is limited to 64 levels: a header of 100,000 open brackets is
+// refused, without the parser recursing that deep, and so is a payload.
+void TestDeepNestingIsRefused() {
+  jws_forge::Key key;
+  jws_forge::make_key("ML-DSA-44", key);
+  std::string header = "{\"alg\":\"ML-DSA-44\",\"kid\":\"forge\"}";
+  std::string payload = "{\"iss\":\"https://forge.example\",\"jti\":\"deep\"}";
+  std::string brackets(100000, '[');
+  check(!verify_set(jws_forge::sign("ML-DSA-44", key, brackets, payload), key.jwks).ok,
+        "a header of 100,000 open brackets verified");
+  check(!verify_set(jws_forge::sign("ML-DSA-44", key, header, "{\"a\":" + brackets + "}"), key.jwks).ok,
+        "a payload of 100,000 open brackets verified");
+  std::string at64;
+  for (int i = 0; i < 63; i++) at64 += "{\"a\":";
+  at64 += "1";
+  for (int i = 0; i < 63; i++) at64 += "}";
+  Outcome ok = verify_set(jws_forge::sign("ML-DSA-44", key, header, at64), key.jwks);
+  check(ok.ok, "a payload nested 63 levels does not verify: " + ok.message);
 }
 
 // The standard XML provider, handed a key it cannot use, refuses: verify
@@ -349,6 +385,7 @@ const std::map<std::string, std::function<void()>> kTests = {
     {"TestNonCanonicalBase64urlIsRefused", TestNonCanonicalBase64urlIsRefused},
     {"TestPssSaltIsHashLength", TestPssSaltIsHashLength},
     {"TestDuplicateMemberNameIsRefused", TestDuplicateMemberNameIsRefused},
+    {"TestDeepNestingIsRefused", TestDeepNestingIsRefused},
     {"TestXmlProviderRefusesAKeyItCannotUse", TestXmlProviderRefusesAKeyItCannotUse},
     {"TestSignatureMethodWithAChildIsRefused", TestSignatureMethodWithAChildIsRefused},
 };
