@@ -895,14 +895,13 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
     event.subject = subject;
     event.payload_json = json_dump(body ? *body : Json());
     if (ends) {
+      // The library's own removals first, then the application's: a
+      // callback that throws cannot keep a row this receiver tracks.
+      for (const std::string& local_id : sessions) forget(receiver, local_id);
       try {
         if (receiver.on_end) receiver.on_end(sessions, event);
       } catch (const std::exception& ex) {
         log_line(receiver, "error", "ssf: onEndSessions threw for " + field.first + " (SET " + jti + " is still acknowledged): " + ex.what());
-        event.ended = false;
-      }
-      if (event.ended) {
-        for (const std::string& local_id : sessions) forget(receiver, local_id);
       }
     }
     std::vector<std::function<void(SignalEvent&)>> handlers;

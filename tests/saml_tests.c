@@ -2392,6 +2392,10 @@ static int test_shared(void) {
   }
   if (!rc && (!tx_acked(tx, jd1) || !tx_acked(tx, jd2))) rc = fail("throw ack");
   if (!rc && (tx_erred(tx, jd1) || tx_erred(tx, jd2))) rc = fail("throw erred");
+  /* The receiver's own rows go first, whatever the callback does. */
+  char dave[128];
+  if (!rc && iya_saml_receiver_sessions_for_person(receiver, "urn:uuid:dave", dave, sizeof dave) != 0)
+    rc = fail("a throwing onEndSessions kept the tracked row");
   int handler_log = 0, end_log = 0;
   for (int i = 0; i < throwing.errors_n; i++) {
     if (contains(throwing.errors[i], "handler for") && contains(throwing.errors[i], "credential-change")) handler_log = 1;
