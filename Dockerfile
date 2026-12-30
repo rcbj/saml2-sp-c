@@ -2,8 +2,15 @@
 # The demo image below does not run it.
 FROM debian:trixie-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev python3 git ca-certificates \
+    build-essential cmake pkg-config libssl-dev libxml2-dev zlib1g-dev libjansson-dev python3 git ca-certificates \
+    curl xz-utils \
  && rm -rf /var/lib/apt/lists/*
+# The two standard cryptography libraries (src/crypto_table.cpp), libjwt 3.8.0
+# and xmlsec1 1.3.14, built from their release archives checked against pinned
+# SHA-256 sums (trixie packages libjwt 1.17 and xmlsec1 1.2.41). The script is
+# the one a consumer without such packages runs too.
+COPY scripts/build-crypto-deps.sh /tmp/build-crypto-deps.sh
+RUN sh /tmp/build-crypto-deps.sh /usr/local && rm /tmp/build-crypto-deps.sh
 WORKDIR /src
 # Only what the build and the suite read, so a new trust chain in demo/ does not
 # rebuild the binaries.
@@ -41,19 +48,22 @@ RUN cmake -S . -B build-nopep -DCMAKE_BUILD_TYPE=Release -DIYA_SAML_PEP=OFF \
  && test ! -e build-nopep/_deps/iya_pep-src \
  && grep -q "define IYA_SAML_PEP 0" build-nopep/include/iya/saml_build.h \
  && ctest --test-dir build-nopep --output-on-failure \
- && cmake --install build-nopep --prefix /tmp/pkg-nopep >/dev/null \
+ && cmake --install build-nopep --prefix /tmp/pkg-nopep \
  && test -z "$(find /tmp/pkg-nopep -name 'libiya_pep*' -o -name 'iya_pepConfig.cmake')" \
  && cmake -S tests/package -B /tmp/consumer-nopep -DCMAKE_PREFIX_PATH=/tmp/pkg-nopep \
-      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" >/dev/null \
- && cmake --build /tmp/consumer-nopep >/dev/null \
+      -Diya_saml_EXPECTED_VERSION="$(tr -d '[:space:]' < VERSION)" \
+ && cmake --build /tmp/consumer-nopep \
  && /tmp/consumer-nopep/consumer
 
 FROM debian:trixie-slim
 # python3 and openssl run scripts/configure_iya_sts.py inside this image, where
 # the saml2-sp command makes the keys and the metadata.
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 libxml2 zlib1g ca-certificates openssl python3 git \
+    libssl3 libxml2 zlib1g libjansson4 ca-certificates openssl python3 git \
  && rm -rf /var/lib/apt/lists/*
+# libjwt and xmlsec1 as the build stage made them.
+COPY --from=build /usr/local/lib/libjwt.so* /usr/local/lib/libxmlsec1*.so* /usr/local/lib/
+RUN ldconfig
 WORKDIR /app
 COPY --from=build /src/build/saml2-sp /usr/local/bin/saml2-sp
 COPY --from=build /src/build/saml-demo /usr/local/bin/saml-demo

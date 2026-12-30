@@ -33,6 +33,13 @@ find_package(OpenSSL 3.5 REQUIRED)
 find_package(Threads REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(ZLIB REQUIRED)
+# The standard cryptography libraries (src/crypto_table.cpp says which algorithm
+# each one carries): libjwt for JWS, xmlsec1 with its OpenSSL backend for XML
+# Signature and XML Encryption. Both are found through pkg-config; the Docker
+# images build them from their release archives (see Dockerfile).
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(IYA_LIBJWT REQUIRED IMPORTED_TARGET libjwt>=3.8.0)
+pkg_check_modules(IYA_XMLSEC REQUIRED IMPORTED_TARGET xmlsec1-openssl>=1.3.14)
 
 # The embedded PEP is iya-pep, fetched at this commit, never a branch. Its own
 # suite stays off; this tree's pep tests run whenever IYA_SAML_PEP is on.
@@ -57,6 +64,9 @@ add_library(iya_saml
   src/crypto.cpp
   src/signer.cpp
   src/xmlenc.cpp
+  src/crypto_table.cpp
+  src/jose_std.cpp
+  src/xmlsec_std.cpp
   src/xml.cpp
   src/sigalg.cpp
   src/http.cpp
@@ -73,7 +83,8 @@ target_include_directories(iya_saml
          $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/include>
          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
   PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB ${IYA_SAML_PEP_TARGET})
+target_link_libraries(iya_saml PUBLIC OpenSSL::SSL OpenSSL::Crypto Threads::Threads LibXml2::LibXml2 ZLIB::ZLIB ${IYA_SAML_PEP_TARGET}
+  PRIVATE PkgConfig::IYA_LIBJWT PkgConfig::IYA_XMLSEC)
 # The C++ headers need C++17; a consumer gets that from the target.
 target_compile_features(iya_saml PUBLIC cxx_std_17)
 set_target_properties(iya_saml PROPERTIES
@@ -204,7 +215,8 @@ set(CONCURRENCY_CASES
   tc_index_lifetimes
   tc_redaction
   tc_hardening
-  tc_concurrency_sealed_index)
+  tc_concurrency_sealed_index
+  ssf_repeated_member_refused)
 foreach(name ${CONCURRENCY_CASES})
   add_test(NAME ${name} COMMAND concurrency_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)
@@ -245,6 +257,27 @@ set(REDIRECT_SIGALG_CASES
 foreach(name ${REDIRECT_SIGALG_CASES})
   add_test(NAME ${name} COMMAND redirect_sigalg_tests ${name})
   set_tests_properties(${name} PROPERTIES TIMEOUT 180)
+endforeach()
+# The algorithm table (src/crypto_table.cpp): a row for every algorithm, what
+# each Iya row waits for, and both providers at once from a barrier.
+add_executable(crypto_table_tests tests/crypto_table.cpp)
+target_include_directories(crypto_table_tests PRIVATE src tests)
+target_compile_definitions(crypto_table_tests PRIVATE SIG_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors"
+  OUTBOUND_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/vectors/outbound")
+target_link_libraries(crypto_table_tests PRIVATE iya_saml OpenSSL::Crypto Threads::Threads)
+set(CRYPTO_TABLE_CASES
+  TestEveryAlgorithmHasOneRow
+  TestEveryIyaRowNamesWhatItWaitsFor
+  TestStandardAndIyaRowsRunInParallel
+  TestNonCanonicalBase64urlIsRefused
+  TestPssSaltIsHashLength
+  TestDuplicateMemberNameIsRefused
+  TestDeepNestingIsRefused
+  TestXmlProviderRefusesAKeyItCannotUse
+  TestSignatureMethodWithAChildIsRefused)
+foreach(name ${CRYPTO_TABLE_CASES})
+  add_test(NAME ${name} COMMAND crypto_table_tests ${name})
+  set_tests_properties(${name} PROPERTIES TIMEOUT 300)
 endforeach()
 # What the SP signs for iya-sts (every XML SignatureMethod, Redirect, POST and
 # ArtifactResolve) and decrypts from it (tests/vectors/outbound/xmlenc, made by

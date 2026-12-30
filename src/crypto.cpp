@@ -290,6 +290,18 @@ std::string b64url_decode(const std::string& in, const std::string& what) {
     bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_';
     if (!ok) throw Failure("signature", "the SET's " + what + " is not base64url");
   }
+  // Decoded strictly: one character over a block, or non-zero unused trailing
+  // bits in the last one, is not base64url (RFC 7515 section 2), so a segment
+  // has one spelling.
+  auto value_of = [](char c) {
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    return c == '-' ? 62 : 63;
+  };
+  size_t rest = in.size() % 4;
+  if (rest == 1 || (rest == 2 && (value_of(in.back()) & 0x0F) != 0) || (rest == 3 && (value_of(in.back()) & 0x03) != 0))
+    throw Failure("signature", "the SET's " + what + " is not base64url");
   std::string padded = in;
   for (char& c : padded) {
     if (c == '-') c = '+';

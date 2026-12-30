@@ -54,6 +54,12 @@ bool jwk_applies(const std::string& alg, const std::string& kid, const Jwk& key)
 // True when sig is alg's signature of signing_input under key. False for any
 // failure, a malformed key or a wrong length included. Throws Unavailable when
 // the running OpenSSL cannot do alg.
+//
+// signing_input is a JWS signing input, BASE64URL(header) "." BASE64URL(payload),
+// each canonical. On a Standard row (src/crypto_table.cpp) libjwt verifies it,
+// and libjwt verifies only a payload that is a JSON object: any other payload
+// (a hash, an HTTP message signature base) is false there, whatever the
+// signature. A signing input over 1 MiB is false on every row.
 bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signing_input, const unsigned char* sig,
                 size_t sig_len);
 
@@ -61,6 +67,13 @@ bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signi
 const std::vector<std::string>& xml_signature_methods();
 std::string xml_signature_method_list();
 bool xml_method_supported(const std::string& uri);
+// Whether key may verify a signature made with the SignatureMethod: RSA of 2048
+// bits or more for rsa-sha*, EC of 256 bits or more for ecdsa-sha*, and each
+// ML-DSA / SLH-DSA method only with a key of exactly its parameter set.
+bool xml_key_fits(EVP_PKEY* key, const std::string& method_uri);
+// When sig is one strict DER Ecdsa-Sig-Value and key is an EC key, its raw
+// r || s form for that key's curve (XML Signature 1.1), and true.
+bool ecdsa_der_as_raw(EVP_PKEY* key, const unsigned char* sig, size_t sig_len, std::vector<unsigned char>& raw);
 // True when sig is the method's signature of the canonical SignedInfo octets under
 // key (from the configured certificate). RSA keys under 2048 bits and EC keys
 // under 256 bits are refused. ECDSA SignatureValue is raw r || s (DER accepted).

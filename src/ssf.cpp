@@ -3,6 +3,7 @@
 
 #include "internal.hpp"
 #include "token_cache.hpp"
+#include "json_names.hpp"
 
 #include <chrono>
 #include <cstdio>
@@ -90,10 +91,12 @@ Json jobj(std::vector<std::pair<std::string, Json>> fields) {
 
 std::string clip(const std::string& text) { return text.size() > 300 ? text.substr(0, 300) : text; }
 
-Json parse_body(const std::string& body) {
+// unique_names: a member named twice is refused, as in a JOSE header. Every
+// answer from the transmitter (discovery, the JWKS, polls) is read that way.
+Json parse_body(const std::string& body, bool unique_names) {
   if (body.empty()) return Json();
   try {
-    return parse_json(body);
+    return unique_names ? parse_jose_json(body) : parse_json(body);
   } catch (const Failure&) {
     return jstr(body);
   }
@@ -442,6 +445,8 @@ SessionRecord tracked_from(const std::string& local_id, const SamlLogin& login, 
 }
 
 std::string verify_compact_jws(const std::string& token, const std::vector<Json>& keys, Json& header_out, Json& payload_out) {
+  // A token over 1 MiB is refused before anything in it is decoded or parsed.
+  if (token.size() > (static_cast<size_t>(1) << 20)) throw Failure("signature", "the SET is longer than 1 MiB");
   std::vector<std::string> parts;
   size_t start = 0;
   for (size_t i = 0; i <= token.size(); i++) {
@@ -454,13 +459,16 @@ std::string verify_compact_jws(const std::string& token, const std::vector<Json>
   std::string header_raw = b64url_decode(parts[0], "header");
   std::string payload_raw = b64url_decode(parts[1], "payload");
   try {
-    header_out = parse_json(header_raw);
-    payload_out = parse_json(payload_raw);
+    header_out = parse_jose_json(header_raw);
+    payload_out = parse_jose_json(payload_raw);
   } catch (const Failure& failure) {
     throw Failure("signature", std::string("the SET's header or payload is not JSON: ") + failure.what());
   }
   if (header_out.type != Json::Type::Object || payload_out.type != Json::Type::Object) {
     throw Failure("signature", "the SET's header or payload is not a JSON object");
+  }
+  if (json_names::has_duplicate(header_raw) || json_names::has_duplicate(payload_raw)) {
+    throw Failure("signature", "the SET's header or payload names a member twice");
   }
   std::string alg = string_of(header_out.find("alg"));
   std::string kty = sigalg::jws_kty(alg);
@@ -529,7 +537,7 @@ CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, c
   HttpResult answer = http_send(url, method, headers, payload, tls, "ssf");
   CallAnswer out;
   out.status = answer.status;
-  out.body = parse_body(answer.body);
+  out.body = parse_body(answer.body, true);
   return out;
 }
 

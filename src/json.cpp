@@ -13,7 +13,7 @@ namespace {
 
 class Parser {
  public:
-  explicit Parser(const std::string& text) : text_(text) {}
+  Parser(const std::string& text, bool unique_names) : text_(text), unique_names_(unique_names) {}
 
   Json parse() {
     skip();
@@ -26,9 +26,20 @@ class Parser {
  private:
   const std::string& text_;
   size_t i_ = 0;
+  int depth_ = 0;
+  // A JOSE header or claim set (parse_jose_json) refuses a member named
+  // twice. Configuration keeps its existing reading, the later member wins.
+  bool unique_names_ = false;
 
+  // JSON nesting is limited to 64 levels: deeper text is refused rather
+  // than recursed into.
+  static constexpr int kMaxDepth = 64;
+
+  // RFC 8259 section 2's four whitespace characters, and no others.
   void skip() {
-    while (i_ < text_.size() && std::isspace(static_cast<unsigned char>(text_[i_]))) i_++;
+    while (i_ < text_.size() &&
+           (text_[i_] == ' ' || text_[i_] == '\t' || text_[i_] == '\n' || text_[i_] == '\r'))
+      i_++;
   }
 
   char peek() const { return i_ < text_.size() ? text_[i_] : '\0'; }
@@ -41,8 +52,12 @@ class Parser {
   Json parse_value() {
     skip();
     char c = peek();
-    if (c == '{') return parse_object();
-    if (c == '[') return parse_array();
+    if (c == '{' || c == '[') {
+      if (++depth_ > kMaxDepth) throw Failure("config", "the configuration cannot be read as JSON: nested too deeply");
+      Json out = c == '{' ? parse_object() : parse_array();
+      depth_--;
+      return out;
+    }
     if (c == '"') {
       Json out;
       out.type = Json::Type::String;
@@ -71,13 +86,16 @@ class Parser {
       skip();
       if (get() != ':') throw Failure("config", "the configuration cannot be read as JSON: expected colon");
       Json value = parse_value();
+      // In a JOSE header or claim set a member named twice is refused (RFC
+      // 7515 section 5.2, RFC 7519 section 4), so no reader of the same text
+      // can see a different value.
       bool replaced = false;
       for (auto& field : out.fields) {
-        if (field.first == key) {
-          field.second = std::move(value);
-          replaced = true;
-          break;
-        }
+        if (field.first != key) continue;
+        if (unique_names_) throw Failure("config", "the configuration cannot be read as JSON: a member is named twice");
+        field.second = std::move(value);
+        replaced = true;
+        break;
       }
       if (!replaced) out.fields.emplace_back(std::move(key), std::move(value));
       skip();
@@ -139,15 +157,18 @@ class Parser {
             out.push_back('\t');
             break;
           case 'u': {
-            unsigned code = 0;
-            for (int n = 0; n < 4; n++) {
-              if (i_ >= text_.size()) throw Failure("config", "the configuration cannot be read as JSON: bad escape");
-              char h = get();
-              code <<= 4;
-              if (h >= '0' && h <= '9') code |= h - '0';
-              else if (h >= 'a' && h <= 'f') code |= h - 'a' + 10;
-              else if (h >= 'A' && h <= 'F') code |= h - 'A' + 10;
-              else throw Failure("config", "the configuration cannot be read as JSON: bad escape");
+            unsigned code = hex4();
+            // A surrogate pair is one code point; a surrogate on its own is
+            // not a character and is refused.
+            if (code >= 0xD800 && code <= 0xDBFF) {
+              if (i_ + 1 >= text_.size() || text_[i_] != '\\' || text_[i_ + 1] != 'u')
+                throw Failure("config", "the configuration cannot be read as JSON: unpaired surrogate");
+              i_ += 2;
+              unsigned low = hex4();
+              if (low < 0xDC00 || low > 0xDFFF) throw Failure("config", "the configuration cannot be read as JSON: unpaired surrogate");
+              code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+            } else if (code >= 0xDC00 && code <= 0xDFFF) {
+              throw Failure("config", "the configuration cannot be read as JSON: unpaired surrogate");
             }
             append_utf8(out, code);
             break;
@@ -162,14 +183,33 @@ class Parser {
     return out;
   }
 
+  unsigned hex4() {
+    unsigned code = 0;
+    for (int n = 0; n < 4; n++) {
+      if (i_ >= text_.size()) throw Failure("config", "the configuration cannot be read as JSON: bad escape");
+      char h = get();
+      code <<= 4;
+      if (h >= '0' && h <= '9') code |= h - '0';
+      else if (h >= 'a' && h <= 'f') code |= h - 'a' + 10;
+      else if (h >= 'A' && h <= 'F') code |= h - 'A' + 10;
+      else throw Failure("config", "the configuration cannot be read as JSON: bad escape");
+    }
+    return code;
+  }
+
   static void append_utf8(std::string& out, unsigned code) {
     if (code < 0x80) {
       out.push_back(static_cast<char>(code));
     } else if (code < 0x800) {
       out.push_back(static_cast<char>(0xC0 | (code >> 6)));
       out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
-    } else {
+    } else if (code < 0x10000) {
       out.push_back(static_cast<char>(0xE0 | (code >> 12)));
+      out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
+      out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
+    } else {
+      out.push_back(static_cast<char>(0xF0 | (code >> 18)));
+      out.push_back(static_cast<char>(0x80 | ((code >> 12) & 0x3F)));
       out.push_back(static_cast<char>(0x80 | ((code >> 6) & 0x3F)));
       out.push_back(static_cast<char>(0x80 | (code & 0x3F)));
     }
@@ -327,7 +367,9 @@ std::string Json::str_or(const std::string& key) const {
   return value->text;
 }
 
-Json parse_json(const std::string& text) { return Parser(text).parse(); }
+Json parse_json(const std::string& text) { return Parser(text, false).parse(); }
+
+Json parse_jose_json(const std::string& text) { return Parser(text, true).parse(); }
 
 std::string json_dump(const Json& value) {
   std::string out;
