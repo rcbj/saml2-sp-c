@@ -119,6 +119,8 @@ class SessionIndex {
   // Those of local_ids whose session began at or before cut_ms (Unix
   // milliseconds); one with no known start time counts as covered.
   std::vector<std::string> created_at_or_before(const std::vector<std::string>& local_ids, std::int64_t cut_ms) const;
+  // Idle timeout and absolute lifetime; 0 turns one off. A negative value
+  // throws Failure("config") and changes nothing.
   void set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime);
 
  private:
