@@ -96,6 +96,8 @@ docker run --rm --user "$(id -u):$(id -g)" \
 
 `iya::saml::SignalsReceiver::create` discovers the transmitter, keeps one poll stream (`urn:ietf:rfc:8936`), and verifies each Security Event Token against the published JWKS. `stop` waits until a poll already running has finished. By default a session ends on `session-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, and `sessions-revoked`. Given the PEP (`ReceiverOptions::pep`) in local mode, or central mode with a Permit cache, the receiver also asks for `pep-policies-changed` (PATCHing a reused stream that lacks it), hands it to the PEP, keeps the PEP told whether the stream carries it, and adds the application as an opaque subject. `verify(state)` (`iya_saml_receiver_verify`) asks the transmitter for a verification event. The C equivalents are `iya_saml_receiver_new`, `iya_saml_receiver_start`, `iya_saml_receiver_poll`, and `iya_saml_receiver_stop`.
 
+The receiver's session index seals each row under a random in-memory key and finds rows by HMAC, a session tracked 30 days ago (or idle for an opt-in idle timeout) is gone at the next read, and `also_end_on` (`iya_saml_receiver_end_on`) adds ending events such as `credential-change`. The replay cache keeps HMACs of assertion ids. [What the library caches](docs/token-cache.md) lists every default and the opt-in `harden_process`.
+
 ## Thread safety
 
 The library is meant for a web application that serves many people at once on many request threads.

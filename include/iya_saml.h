@@ -147,6 +147,28 @@ int iya_saml_receiver_poll(iya_saml_receiver* receiver, int* more, iya_saml_erro
 int iya_saml_receiver_stream_id(const iya_saml_receiver* receiver, char* buf, size_t cap);
 int iya_saml_receiver_sessions_for_person(const iya_saml_receiver* receiver, const char* person, char* buf, size_t cap);
 
+/* The receiver's session index and the opt-in hardening (docs/token-cache.md).
+   iya_saml_receiver_end_on: whether event_type also ends the sessions it
+   names (1) or not (0), beyond the defaults; call it before start.
+   iya_saml_receiver_set_session_lifetimes: idle timeout and absolute lifetime
+   in seconds (defaults 0, off, and 2592000; 0 turns one off; a negative
+   value is refused with a log line and changes nothing).
+   iya_saml_harden_process: IYA_SAML_HARDEN_NO_DUMPS is
+   prctl(PR_SET_DUMPABLE, 0), IYA_SAML_HARDEN_NO_CORE_FILES is
+   setrlimit(RLIMIT_CORE, 0), IYA_SAML_HARDEN_LOCK_KEYS holds every cache key
+   made afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only); 0, or -1 naming a step that failed (the
+   others apply). The library never calls it.
+   Call it before starting any thread: setting up the secure heap is not
+   safe while other threads use OpenSSL. */
+void iya_saml_receiver_end_on(iya_saml_receiver* receiver, const char* event_type, int ends);
+void iya_saml_receiver_set_session_lifetimes(iya_saml_receiver* receiver, long idle_timeout_sec,
+                                             long absolute_lifetime_sec);
+#define IYA_SAML_HARDEN_NO_DUMPS 1u
+#define IYA_SAML_HARDEN_NO_CORE_FILES 2u
+#define IYA_SAML_HARDEN_LOCK_KEYS 4u
+#define IYA_SAML_HARDEN_ALL 7u
+int iya_saml_harden_process(unsigned flags, iya_saml_error* err);
+
 /* The Shared Signals receiver, with its TLS client identity, Add/Remove
    Subject and the embedded PEP. tls_* NULL or "" are left out. add_subjects
    is 1 (the default after iya_saml_receiver_options_init) or 0. pep_of is

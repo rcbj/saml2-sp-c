@@ -547,6 +547,41 @@ int iya_saml_receiver_start(iya_saml_receiver* receiver, iya_saml_error* err) {
   }
 }
 
+void iya_saml_receiver_end_on(iya_saml_receiver* receiver, const char* event_type, int ends) {
+  if (!receiver || !event_type) return;
+  try {
+    reinterpret_cast<ReceiverBox*>(receiver)->receiver->end_on(event_type, ends != 0);
+  } catch (const std::exception& ex) {
+    // Out of memory, say: no C++ exception crosses into C.
+    std::fprintf(stderr, "saml: error: iya_saml_receiver_end_on: %s\n", ex.what());
+  }
+}
+
+void iya_saml_receiver_set_session_lifetimes(iya_saml_receiver* receiver, long idle_timeout_sec,
+                                             long absolute_lifetime_sec) {
+  if (!receiver) return;
+  try {
+    reinterpret_cast<ReceiverBox*>(receiver)->receiver->sessions().set_lifetimes(
+        std::chrono::seconds(idle_timeout_sec), std::chrono::seconds(absolute_lifetime_sec));
+  } catch (const std::exception& ex) {
+    // A negative lifetime is refused and changes nothing.
+    std::fprintf(stderr, "saml: error: iya_saml_receiver_set_session_lifetimes: %s\n", ex.what());
+  }
+}
+
+int iya_saml_harden_process(unsigned flags, iya_saml_error* err) {
+  try {
+    iya::saml::harden_process(flags);
+    return 0;
+  } catch (const iya::saml::Failure& failure) {
+    fill_error(err, failure);
+    return -1;
+  } catch (const std::exception& ex) {
+    fill_error(err, iya::saml::Failure("internal", ex.what()));
+    return -1;
+  }
+}
+
 void iya_saml_receiver_stop(iya_saml_receiver* receiver) {
   if (!receiver) return;
   try {
