@@ -217,7 +217,8 @@ set(CONCURRENCY_CASES
   tc_hardening
   tc_concurrency_sealed_index
   ssf_repeated_member_refused
-  ssf_late_set_keeps_later_sign_in)
+  ssf_late_set_keeps_later_sign_in
+  ssf_unusable_poll_answer_is_logged)
 foreach(name ${CONCURRENCY_CASES})
   add_test(NAME ${name} COMMAND concurrency_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)

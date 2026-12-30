@@ -48,8 +48,9 @@ if [ -n "${OPENSSL_PREFIX:-}" ]; then
   esac
   [ -d "$OPENSSL_PREFIX/include/openssl" ] || { echo "build-crypto-deps.sh: no OpenSSL headers in $OPENSSL_PREFIX" >&2; exit 1; }
   OPENSSL_CMAKE="-DOPENSSL_ROOT_DIR=$OPENSSL_PREFIX"
-  # The built libraries find that OpenSSL at run time through an rpath, so
-  # neither LD_LIBRARY_PATH nor DYLD_LIBRARY_PATH is needed.
+  # libjwt and xmlsec1 find this OpenSSL at run time through their own rpath,
+  # so they need no LD_LIBRARY_PATH or DYLD_LIBRARY_PATH. That rpath is theirs
+  # only: the application that links them needs its own (see the header).
   OPENSSL_LIBDIR="$OPENSSL_PREFIX/lib"
   [ -d "$OPENSSL_PREFIX/lib64" ] && OPENSSL_LIBDIR="$OPENSSL_PREFIX/lib64"
   OPENSSL_RPATH="-DCMAKE_INSTALL_RPATH=$OPENSSL_LIBDIR"
