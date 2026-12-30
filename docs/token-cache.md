@@ -27,7 +27,7 @@ This library holds no token: a SAML session is the application's. Two things are
 | Wiping | **On**: keys and every decrypted row are wiped with `OPENSSL_cleanse` when released. |
 | Process hardening | **Off**; the library never calls it. |
 
-What this library does **not** do, because it caches no tokens: key providers for a shared store and compare-and-set refresh. SAML has no refresh, and the index lives in one process (README, *Thread safety*). A session an event ends is removed from the index first, and then `on_end_sessions` is called, where the application removes it from its own store. If `on_end_sessions` throws (or returns an error from C), that is logged and the SET is still acknowledged.
+What this library does **not** do, because it caches no tokens: key providers for a shared store and compare-and-set refresh. SAML has no refresh, and the index lives in one process (README, *Thread safety*). An event ends only the sessions tracked at or before the earlier of its `iat` and its arrival, plus 60 seconds of clock tolerance, so a SET that arrives late does not end a sign-in made after it; a session with no known start time counts as covered. A session an event ends is removed from the index first (one that cannot be removed is logged and the rest still go), and then `on_end_sessions` is called, where the application removes it from its own store. If `on_end_sessions` throws (or returns an error from C), that is logged and the SET is still acknowledged.
 
 After an upgrade nothing persists to change: both caches live only in memory and start empty.
 

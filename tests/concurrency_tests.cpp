@@ -39,6 +39,7 @@
 #include <atomic>
 #include <limits>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -294,9 +295,11 @@ class Transmitter {
     return "";
   }
 
-  std::string put_set(const std::string& event_type, const std::string& sub_id_json) {
+  // iat_offset: seconds added to now for the SET's iat.
+  std::string put_set(const std::string& event_type, const std::string& sub_id_json, long iat_offset = 0) {
     std::string jti = iya::saml::new_id().substr(1);
-    std::string payload = "{\"iss\":\"" + url() + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":1,\"sub_id\":" + sub_id_json +
+    std::string iat = std::to_string(static_cast<long long>(std::time(nullptr)) + iat_offset);
+    std::string payload = "{\"iss\":\"" + url() + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":" + iat + ",\"sub_id\":" + sub_id_json +
                           ",\"events\":{\"" + event_type + "\":{\"event_timestamp\":1}}}";
     std::string signing = b64url("{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"secevent+jwt\"}") + "." + b64url(payload);
     std::string token = signing + "." + b64url(iya::saml::rsa_sign_pkcs1(key_, signing, EVP_sha256()));
@@ -681,6 +684,30 @@ void test_account_event_complex() {
   }
 }
 
+// A SET that arrives late ends only the sessions that began at or before its
+// iat plus 60 s: a sign-in made after it stays.
+void test_late_set_keeps_later_sign_in() {
+  Transmitter tx;
+  Record record;
+  iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+  options.add_subjects = false;
+  auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("L-1", login_of("urn:uuid:lena", "IDP-L1"));
+  std::string person = "{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() + "\",\"sub\":\"urn:uuid:lena\"}";
+  std::string late = tx.put_set(iya::saml::event_uri("account_disabled"), person, -120);
+  receiver.poll_once();
+  receiver.poll_once();
+  expect(tx.acked(late), "the late SET was acknowledged");
+  expect(receiver.sessions().contains("L-1"), "a sign-in after a late SET's iat stays");
+  std::string now = tx.put_set(iya::saml::event_uri("account_disabled"), person);
+  receiver.poll_once();
+  receiver.poll_once();
+  expect(tx.acked(now), "the SET was acknowledged");
+  expect(!receiver.sessions().contains("L-1"), "a SET issued after the sign-in ends it");
+  receiver.stop();
+}
+
 // One index, eight threads: each adds its own sessions, finds them, takes some
 // and removes others, while all the threads search. Nothing is lost or crossed.
 void test_session_index() {
@@ -881,6 +908,7 @@ int main(int argc, char** argv) {
     else if (name == "tc_redaction") tc_redaction();
     else if (name == "tc_hardening") tc_hardening();
     else if (name == "tc_concurrency_sealed_index") tc_concurrency_sealed_index();
+    else if (name == "ssf_late_set_keeps_later_sign_in") test_late_set_keeps_later_sign_in();
     else if (name == "ssf_repeated_member_refused") test_repeated_member_refused();
     else {
       std::cerr << "unknown case " << name << "\n";

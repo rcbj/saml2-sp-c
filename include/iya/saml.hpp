@@ -116,6 +116,9 @@ class SessionIndex {
   // Every session of the people (or, without a person, the email addresses)
   // the rows of this IdP session belong to, those rows included.
   std::vector<std::string> by_account_of_idp_session(const std::string& idp_session) const;
+  // Those of local_ids whose session began at or before cut_ms (Unix
+  // milliseconds); one with no known start time counts as covered.
+  std::vector<std::string> created_at_or_before(const std::vector<std::string>& local_ids, std::int64_t cut_ms) const;
   void set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime);
 
  private:

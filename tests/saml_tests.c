@@ -1106,7 +1106,7 @@ static char* put_set(Tx* tx, const char* event_type, const char* sub_json, const
   char* jti = new_id();
   memmove(jti, jti + 1, strlen(jti));
   char* payload = malloc(strlen(event_type) + strlen(sub_json) + strlen(iss) + strlen(aud) + (extra ? strlen(extra) : 0) + 256);
-  sprintf(payload, "{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":1,\"sub_id\":%s,\"events\":{\"%s\":{\"event_timestamp\":1%s%s}}}", iss, aud, jti, sub_json, event_type,
+  sprintf(payload, "{\"iss\":\"%s\",\"aud\":\"%s\",\"jti\":\"%s\",\"iat\":%lld,\"sub_id\":%s,\"events\":{\"%s\":{\"event_timestamp\":1%s%s}}}", iss, aud, jti, (long long)time(NULL), sub_json, event_type,
           extra && extra[0] ? "," : "", extra ? extra : "");
   char* token = sign_jws(payload, key, NULL);
   pthread_mutex_lock(&tx->mu);

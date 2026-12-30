@@ -399,6 +399,19 @@ std::vector<std::string> SessionIndex::by_account_of_idp_session(const std::stri
   });
 }
 
+std::vector<std::string> SessionIndex::created_at_or_before(const std::vector<std::string>& local_ids,
+                                                         std::int64_t cut_ms) const {
+  std::vector<std::string> out;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (const std::string& id : local_ids) {
+    auto found = impl_->sessions.find(impl_->hash("saml-session-id", id));
+    // A row with no known start time counts as covered.
+    if (found == impl_->sessions.end() || found->second.created_ms <= 0 || found->second.created_ms <= cut_ms)
+      out.push_back(id);
+  }
+  return out;
+}
+
 bool SessionIndex::contains(const std::string& local_id) const {
   std::string slot = impl_->hash("saml-session-id", local_id);
   std::lock_guard<std::mutex> lock(impl_->mu);
@@ -826,7 +839,11 @@ std::vector<std::string> sessions_for(ReceiverImpl& receiver, const std::string&
   return {};
 }
 
+// The clock tolerance a SET's time is given against a session's start.
+constexpr std::int64_t kSignalClockToleranceMs = 60000;
+
 void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::string& token) {
+  const std::int64_t arrived_ms = unix_ms(std::chrono::system_clock::now());
   std::vector<Json> keys = load_jwks(receiver, false);
   Json header;
   Json payload;
@@ -888,7 +905,15 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
       have_subject = true;
     }
     auto subject = have_subject ? subject_of(subject_source, issuer) : std::map<std::string, std::string>{};
-    auto sessions = sessions_for(receiver, field.first, subject);
+    // Only sessions that began at or before the event (the earlier of its
+    // iat and its arrival, plus the clock tolerance) are ended: a SET that
+    // arrives late does not end a sign-in made after it.
+    std::int64_t since_ms = arrived_ms;
+    const Json* iat = payload.find("iat");
+    if (iat && iat->type == Json::Type::Number && iat->num > 0 && iat->num * 1000 < static_cast<double>(since_ms))
+      since_ms = static_cast<std::int64_t>(iat->num * 1000);
+    auto sessions = receiver.index.created_at_or_before(sessions_for(receiver, field.first, subject),
+                                                        since_ms + kSignalClockToleranceMs);
     bool ends = false;
     {
       std::lock_guard<std::mutex> lock(receiver.mu);
@@ -905,7 +930,15 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
     if (ends) {
       // The library's own removals first, then the application's: a
       // callback that throws cannot keep a row this receiver tracks.
-      for (const std::string& local_id : sessions) forget(receiver, local_id);
+      // Each on its own: one that fails is logged and the rest still go, so
+      // on_end hears of every session already forgotten.
+      for (const std::string& local_id : sessions) {
+        try {
+          forget(receiver, local_id);
+        } catch (const std::exception& ex) {
+          log_line(receiver, "error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+        }
+      }
       try {
         if (receiver.on_end) receiver.on_end(sessions, event);
       } catch (const std::exception& ex) {
