@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "token_cache.hpp"
 #include "iya/saml.hpp"
 #include "sigalg.hpp"
 #include "signer.hpp"
@@ -75,6 +76,8 @@ struct Json {
 };
 
 Json parse_json(const std::string& text);
+// parse_json for a JOSE header or claim set: a member named twice is refused.
+Json parse_jose_json(const std::string& text);
 std::string json_dump(const Json& value);
 
 struct OwnedKey {
@@ -258,6 +261,8 @@ std::string iso_now();
 std::string iso_at(std::chrono::system_clock::time_point when);
 std::int64_t unix_ms(std::chrono::system_clock::time_point when);
 
+// Assertions already accepted, kept as HMAC-SHA-256 of the issuer and id
+// under a random key made with the cache (docs/token-cache.md).
 class ReplayCache {
  public:
   explicit ReplayCache(int max_entries = 10000);
@@ -265,6 +270,7 @@ class ReplayCache {
 
  private:
   std::mutex mu_;
+  tokencache::SecretKey key_ = tokencache::SecretKey::Random();
   std::map<std::string, std::int64_t> entries_;
   int max_;
 };

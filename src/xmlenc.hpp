@@ -1,13 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
-// The cryptography of XML Encryption 1.1 as iya-sts uses it to an SP, without
-// the XML: content ciphers (AES-GCM; AES-CBC only when allowed), and the three
-// key-management families: RSA-OAEP key transport, ECDH-ES key agreement with
-// ConcatKDF and AES key wrap, and ML-KEM-512/768/1024 with HKDF (no wrap; the
-// HKDF output is the content key; draft-eastlake-rfc9231bis-xmlsec-uris).
-// Every cryptographic failure throws Error with kDecryptFailed, so the
-// error says nothing about where decryption failed.
+// XML Encryption 1.1 as iya-sts uses it to an SP: the names, the key rules,
+// and the one key-management family no released xmlsec1 handles in iya-sts's
+// form, ML-KEM-512/768/1024 followed by HKDF (no wrap; the HKDF output is the
+// content key; draft-eastlake-rfc9231bis-xmlsec-uris). RSA-OAEP, ECDH-ES with
+// ConcatKDF and AES key wrap, and the content ciphers are xmlsec1's
+// (src/xmlsec_std.cpp, chosen by src/crypto_table.cpp). Every cryptographic
+// failure throws Error with kDecryptFailed, so the error says nothing about
+// where decryption failed.
 
 #pragma once
 
@@ -62,28 +63,18 @@ std::vector<std::string> key_management_for(EVP_PKEY* key);
 // Refuses a key that cannot decrypt (RSA under 2048 bits, EC other than P-256/384/521, a signature-only key).
 void check_decryption_key(EVP_PKEY* key);
 
-// IV || ciphertext || tag (GCM: 12-octet IV, 16-octet tag); IV || ciphertext (CBC: the
-// padding is XML Encryption's: the last octet is the padding length, 1 to 16; the other
-// padding octets are arbitrary).
-std::string decrypt_content(const Cipher& cipher, const std::string& key, const std::string& blob);
-
-// RSA-OAEP with the digest and MGF1 hash given. On any failure returns want_len random
-// octets, so a wrong key fails later at the content cipher like every other failure.
-std::string rsa_oaep_unwrap(EVP_PKEY* key, const std::string& blob, const EVP_MD* md, const EVP_MD* mgf, size_t want_len);
-
 // ML-KEM decapsulation, then HKDF (PRF hmac-sha256/384/512, no salt) with the Info and
 // KeyLength the EncryptedKey carries. kem_uri must match the key's parameter set.
 std::string mlkem_content_key(EVP_PKEY* key, const std::string& kem_uri, const std::string& ciphertext, const std::string& info,
                               const std::string& prf_uri, size_t key_len);
 
-// ECDH-ES with the originator's public point (uncompressed) on curve_oid
-// ("1.2.840.10045.3.1.7", "1.3.132.0.34", "1.3.132.0.35"), then ConcatKDF (NIST SP
-// 800-56A; AlgorithmID, PartyUInfo, PartyVInfo hex bit strings whose first octet is the
-// count of padding bits) with the digest named, giving a key of kek_len octets.
-std::string ecdh_es_kek(EVP_PKEY* key, const std::string& curve_oid, const std::string& point, const std::string& algorithm_id_hex,
-                        const std::string& party_u_hex, const std::string& party_v_hex, const std::string& digest_uri, size_t kek_len);
-
-// RFC 3394 AES key unwrap.
-std::string aes_kw_unwrap(const std::string& kek, const std::string& wrapped);
+// The checks on an ECDH-ES AgreementMethod made before xmlsec1 agrees the key:
+// the originator's curve (curve_oid "1.2.840.10045.3.1.7", "1.3.132.0.34" or
+// "1.3.132.0.35") is P-256/384/521 and the decryption key's own, its point
+// (uncompressed) is on that curve, the ConcatKDF digest is SHA-256/384/512, and
+// AlgorithmID, PartyUInfo and PartyVInfo are hex bit strings without padding
+// bits. Throws Error with the reason (or kDecryptFailed for a bad point).
+void check_ecdh_es(EVP_PKEY* key, const std::string& curve_oid, const std::string& point, const std::string& algorithm_id_hex,
+                   const std::string& party_u_hex, const std::string& party_v_hex, const std::string& digest_uri);
 
 }  // namespace iya::saml::xmlenc

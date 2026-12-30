@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <iosfwd>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -89,26 +90,42 @@ struct SessionRecord {
   std::optional<std::chrono::system_clock::time_point> expires;
 };
 
+// What the receiver knows of the application's sign-ins (docs/token-cache.md):
+// each row is sealed (AES-256-GCM) under a random key made with the index and
+// held only in memory, and looked up by HMAC-SHA-256 of its id, person, email
+// and IdP session, never by the values themselves. A row older than the
+// absolute lifetime (default 30 days) or idle for the idle timeout (off by
+// default) is gone at the next read; 0 turns either off.
 class SessionIndex {
  public:
   explicit SessionIndex(int max_entries = 100000);
+  ~SessionIndex();
+  SessionIndex(const SessionIndex&) = delete;
+  SessionIndex& operator=(const SessionIndex&) = delete;
   void add(SessionRecord record);
   void remove(const std::string& local_id);
-  // False when the id is missing or past its expiry. Does not drop the row.
+  // False when the id is missing, past its expiry, or past a lifetime. Does
+  // not drop the row. A true answer counts as use (written at most once a
+  // minute).
   bool contains(const std::string& local_id) const;
   // The row, then dropped, including one that has already expired.
   std::optional<SessionRecord> take(const std::string& local_id);
   std::vector<std::string> by_person(const std::string& person) const;
   std::vector<std::string> by_email(const std::string& email) const;
   std::vector<std::string> by_idp_session(const std::string& idp_session) const;
+  // Every session of the people (or, without a person, the email addresses)
+  // the rows of this IdP session belong to, those rows included.
+  std::vector<std::string> by_account_of_idp_session(const std::string& idp_session) const;
+  // Those of local_ids whose session began at or before cut_ms (Unix
+  // milliseconds); one with no known start time counts as covered.
+  std::vector<std::string> created_at_or_before(const std::vector<std::string>& local_ids, std::int64_t cut_ms) const;
+  // Idle timeout and absolute lifetime; 0 turns one off. A negative value
+  // throws Failure("config") and changes nothing.
+  void set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime);
 
  private:
-  std::vector<std::string> find(const std::function<bool(const SessionRecord&)>& match) const;
-  void drop_locked(const std::string& local_id);
-  mutable std::mutex mu_;
-  mutable std::map<std::string, SessionRecord> sessions_;
-  mutable std::vector<std::string> order_;
-  int max_;
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
 };
 
 #if IYA_SAML_PEP
@@ -122,6 +139,19 @@ struct KeyPair {
   std::string fingerprint_sha256;
   std::string valid_to;
 };
+
+// Printing a KeyPair never shows the private key.
+std::ostream& operator<<(std::ostream& out, const KeyPair& pair);
+
+// Opt-in process hardening (docs/token-cache.md); the library never calls it.
+// kHardenNoDumps is prctl(PR_SET_DUMPABLE, 0), kHardenNoCoreFiles is
+// setrlimit(RLIMIT_CORE, 0), kHardenLockKeys holds every cache key made
+// afterwards in OpenSSL's secure heap (NO_DUMPS is Linux only).
+// Throws Failure("config") naming a step that
+// failed; the others still apply. Call it before starting any thread:
+// setting up the secure heap is not safe while other threads use OpenSSL.
+enum HardenFlags : unsigned { kHardenNoDumps = 1, kHardenNoCoreFiles = 2, kHardenLockKeys = 4, kHardenAll = 7 };
+void harden_process(unsigned flags = kHardenAll);
 
 struct KeyDestination {
   std::string key_path;
@@ -241,6 +271,11 @@ struct ReceiverOptions {
   std::function<void(const std::string& level, const std::string& message)> log;
   // Add Subject at sign-in and Remove Subject when the last one ends. Default on.
   bool add_subjects = true;
+  // Event types that also end the sessions they name, beyond the defaults
+  // (session-revoked, sessions-revoked, account-disabled, account-purged,
+  // credential-compromise): for example credential-change,
+  // token-claims-change or identifier-changed. Empty by default.
+  std::vector<std::string> also_end_on;
 #if IYA_SAML_PEP
   // When set, and the PEP wants policy events, they ride this receiver's stream.
   std::shared_ptr<iya::pep::Pep> pep;
@@ -274,6 +309,9 @@ class SignalsReceiver {
   // when the transmitter publishes no verification_endpoint, when there is no
   // stream yet (call start() first), or when it answers other than 200 or 204.
   void verify(const std::string& state = "");
+  // Whether an event type ends the sessions it names (see
+  // ReceiverOptions::also_end_on). Call it before start().
+  void end_on(const std::string& event_type, bool ends);
 
  private:
   struct Impl;

@@ -1,5 +1,15 @@
 # SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 # SPDX-License-Identifier: MIT
 #
-# ThreadSanitizer suppressions for tests/tsan.sh. Empty on purpose: a race in
-# this repository is fixed, not suppressed.
+# ThreadSanitizer suppressions for tests/tsan.sh. A race in this repository is
+# fixed, not suppressed; the one entry below is OpenSSL's, not ours.
+
+# OpenSSL 3.5 looks its caches up with lock-free, RCU-style reads whose
+# ordering ThreadSanitizer cannot see in an uninstrumented libcrypto, so two
+# threads' first use of an algorithm is reported as a race inside
+# libcrypto.so.3. jose_std::init() fills those caches before the first
+# verification, but not every path that reaches OpenSSL goes through it.
+# It makes ThreadSanitizer ignore the memory accesses libcrypto makes through
+# its interceptors (memcpy, memcmp); races between two accesses in this
+# repository's own, instrumented code are still reported.
+called_from_lib:libcrypto.so.3

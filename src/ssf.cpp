@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: MIT
 
 #include "internal.hpp"
+#include "token_cache.hpp"
+#include "json_names.hpp"
 
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <utility>
 
 namespace iya::saml {
@@ -88,10 +91,17 @@ Json jobj(std::vector<std::pair<std::string, Json>> fields) {
 
 std::string clip(const std::string& text) { return text.size() > 300 ? text.substr(0, 300) : text; }
 
-Json parse_body(const std::string& body) {
+// unique_names: a member named twice is refused, as in a JOSE header. Every
+// answer from the transmitter (discovery, the JWKS, polls) is read that way.
+// parsed says whether body was JSON at all; when it was not, the answer is
+// its text as a string.
+Json parse_body(const std::string& body, bool unique_names, bool* parsed = nullptr) {
+  if (parsed) *parsed = false;
   if (body.empty()) return Json();
   try {
-    return parse_json(body);
+    Json out = unique_names ? parse_jose_json(body) : parse_json(body);
+    if (parsed) *parsed = true;
+    return out;
   } catch (const Failure&) {
     return jstr(body);
   }
@@ -205,87 +215,232 @@ std::map<std::string, std::string> subject_of(const Json& sub_id, const std::str
   return out;
 }
 
-SessionIndex::SessionIndex(int max_entries) : max_(max_entries > 0 ? max_entries : 100000) {}
+namespace {
 
-void SessionIndex::drop_locked(const std::string& local_id) {
-  sessions_.erase(local_id);
-  std::vector<std::string> next;
-  for (const std::string& id : order_) {
-    if (id != local_id) next.push_back(id);
+const char* const kSessionNs = "saml-session";
+
+std::string record_plain(const SessionRecord& r) {
+  std::string out;
+  for (const std::string* part : {&r.local_id, &r.person, &r.email}) {
+    out += *part;
+    out.push_back('\0');
   }
-  order_ = std::move(next);
-}
-
-void SessionIndex::add(SessionRecord record) {
-  std::lock_guard<std::mutex> lock(mu_);
-  if (!sessions_.count(record.local_id) && static_cast<int>(sessions_.size()) >= max_) {
-    auto now = unix_ms(std::chrono::system_clock::now());
-    std::vector<std::string> expired;
-    for (const std::string& key : order_) {
-      const SessionRecord& value = sessions_[key];
-      if (value.expires && unix_ms(*value.expires) <= now) expired.push_back(key);
-    }
-    for (const std::string& key : expired) drop_locked(key);
-    while (static_cast<int>(sessions_.size()) >= max_ && !order_.empty()) drop_locked(order_.front());
-  }
-  if (!record.email.empty()) record.email = lower_copy(record.email);
-  if (!sessions_.count(record.local_id)) order_.push_back(record.local_id);
-  sessions_[record.local_id] = std::move(record);
-}
-
-void SessionIndex::remove(const std::string& local_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  drop_locked(local_id);
-}
-
-std::vector<std::string> SessionIndex::find(const std::function<bool(const SessionRecord&)>& match) const {
-  auto now = unix_ms(std::chrono::system_clock::now());
-  std::vector<std::string> out;
-  std::vector<std::string> keep;
-  for (const std::string& key : order_) {
-    auto found = sessions_.find(key);
-    if (found == sessions_.end()) continue;
-    if (found->second.expires && unix_ms(*found->second.expires) <= now) {
-      sessions_.erase(found);
-      continue;
-    }
-    keep.push_back(key);
-    if (match(found->second)) out.push_back(key);
-  }
-  order_ = std::move(keep);
+  out += r.idp_session;
   return out;
 }
 
+bool record_from_plain(const std::string& text, SessionRecord& r) {
+  std::vector<std::string> parts;
+  size_t start = 0;
+  for (size_t i = 0; i <= text.size(); i++) {
+    if (i == text.size() || text[i] == '\0') {
+      parts.push_back(text.substr(start, i - start));
+      start = i + 1;
+    }
+  }
+  if (parts.size() != 4) return false;
+  r.local_id = parts[0];
+  r.person = parts[1];
+  r.email = parts[2];
+  r.idp_session = parts[3];
+  return true;
+}
+
+}  // namespace
+
+struct SessionIndex::Impl {
+  struct Held {
+    std::string person;
+    std::string email;
+    std::string idp_session;
+    std::optional<std::chrono::system_clock::time_point> expires;
+    std::int64_t created_ms = 0;
+    std::int64_t last_used_ms = 0;
+    std::string sealed;
+  };
+  mutable std::mutex mu;
+  tokencache::SecretKey key = tokencache::SecretKey::Random();
+  tokencache::SecretKey index_key = tokencache::SecretKey::Random();
+  std::map<std::string, Held> sessions;
+  std::vector<std::string> order;
+  int max = 100000;
+  std::int64_t idle_ms = 0;
+  std::int64_t absolute_ms = 2592000LL * 1000;
+
+  std::string hash(const char* what, const std::string& value) const {
+    return tokencache::SlotKey(&index_key, what, value);
+  }
+  bool live(const Held& h, std::int64_t now) const {
+    if (h.expires && unix_ms(*h.expires) <= now) return false;
+    if (absolute_ms > 0 && now - h.created_ms >= absolute_ms) return false;
+    if (idle_ms > 0 && now - h.last_used_ms >= idle_ms) return false;
+    return true;
+  }
+  bool open(const std::string& slot, const Held& h, SessionRecord& out) const {
+    std::string plain;
+    bool ok = tokencache::Open(key, kSessionNs, slot, h.sealed, plain) && record_from_plain(plain, out);
+    tokencache::Wipe(plain);
+    if (ok) out.expires = h.expires;
+    return ok;
+  }
+  void drop(const std::string& slot) {
+    sessions.erase(slot);
+    std::vector<std::string> next;
+    for (const std::string& id : order) {
+      if (id != slot) next.push_back(id);
+    }
+    order = std::move(next);
+  }
+  // Every live row a predicate on its hashes takes, as local ids; dead rows go.
+  std::vector<std::string> find(const std::function<bool(const Held&)>& match) {
+    auto now = unix_ms(std::chrono::system_clock::now());
+    std::vector<std::string> out;
+    std::vector<std::string> keep;
+    for (const std::string& slot : order) {
+      auto found = sessions.find(slot);
+      if (found == sessions.end()) continue;
+      if (!live(found->second, now)) {
+        sessions.erase(found);
+        continue;
+      }
+      keep.push_back(slot);
+      SessionRecord record;
+      if (match(found->second) && open(slot, found->second, record)) out.push_back(record.local_id);
+    }
+    order = std::move(keep);
+    return out;
+  }
+};
+
+SessionIndex::SessionIndex(int max_entries) : impl_(std::make_unique<Impl>()) {
+  impl_->max = max_entries > 0 ? max_entries : 100000;
+}
+
+SessionIndex::~SessionIndex() = default;
+
+void SessionIndex::set_lifetimes(std::chrono::seconds idle_timeout, std::chrono::seconds absolute_lifetime) {
+  if (idle_timeout.count() < 0 || absolute_lifetime.count() < 0)
+    throw Failure("config", "a session lifetime must not be negative (0 turns it off)");
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  // Seconds to milliseconds, clamped so a huge value cannot overflow: past
+  // the clamp (about 292 million years) it is as good as off.
+  constexpr std::int64_t kMaxSec = std::numeric_limits<std::int64_t>::max() / 1000;
+  auto ms = [&](std::int64_t sec) -> std::int64_t { return sec <= 0 ? 0 : (sec > kMaxSec ? kMaxSec : sec) * 1000; };
+  impl_->idle_ms = ms(static_cast<std::int64_t>(idle_timeout.count()));
+  impl_->absolute_ms = ms(static_cast<std::int64_t>(absolute_lifetime.count()));
+}
+
+void SessionIndex::add(SessionRecord record) {
+  if (!record.email.empty()) record.email = lower_copy(record.email);
+  Impl& in = *impl_;
+  std::string slot = in.hash("saml-session-id", record.local_id);
+  Impl::Held held;
+  held.person = record.person.empty() ? std::string() : in.hash("saml-person", record.person);
+  held.email = record.email.empty() ? std::string() : in.hash("saml-email", record.email);
+  held.idp_session = record.idp_session.empty() ? std::string() : in.hash("saml-idp-session", record.idp_session);
+  held.expires = record.expires;
+  held.created_ms = unix_ms(std::chrono::system_clock::now());
+  held.last_used_ms = held.created_ms;
+  std::string plain = record_plain(record);
+  held.sealed = tokencache::Seal(in.key, "memory", kSessionNs, slot, plain);
+  tokencache::Wipe(plain);
+  std::lock_guard<std::mutex> lock(in.mu);
+  if (!in.sessions.count(slot) && static_cast<int>(in.sessions.size()) >= in.max) {
+    auto now = held.created_ms;
+    std::vector<std::string> dead;
+    for (const std::string& key : in.order) {
+      auto found = in.sessions.find(key);
+      if (found != in.sessions.end() && !in.live(found->second, now)) dead.push_back(key);
+    }
+    for (const std::string& key : dead) in.drop(key);
+    while (static_cast<int>(in.sessions.size()) >= in.max && !in.order.empty()) in.drop(in.order.front());
+  }
+  if (!in.sessions.count(slot)) in.order.push_back(slot);
+  in.sessions[slot] = std::move(held);
+}
+
+void SessionIndex::remove(const std::string& local_id) {
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  impl_->drop(slot);
+}
+
 std::vector<std::string> SessionIndex::by_person(const std::string& person) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.person == person; });
+  std::string want = impl_->hash("saml-person", person);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find([&](const Impl::Held& h) { return !h.person.empty() && tokencache::Same(h.person, want); });
 }
 
 std::vector<std::string> SessionIndex::by_email(const std::string& email) const {
-  std::string wanted = lower_copy(email);
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.email == wanted; });
+  std::string want = impl_->hash("saml-email", lower_copy(email));
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find([&](const Impl::Held& h) { return !h.email.empty() && tokencache::Same(h.email, want); });
 }
 
 std::vector<std::string> SessionIndex::by_idp_session(const std::string& idp_session) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  return find([&](const SessionRecord& session) { return session.idp_session == idp_session; });
+  std::string want = impl_->hash("saml-idp-session", idp_session);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  return impl_->find(
+      [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); });
+}
+
+std::vector<std::string> SessionIndex::by_account_of_idp_session(const std::string& idp_session) const {
+  std::string want = impl_->hash("saml-idp-session", idp_session);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto of_session = [&](const Impl::Held& h) { return !h.idp_session.empty() && tokencache::Same(h.idp_session, want); };
+  std::vector<std::string> people;
+  std::vector<std::string> mails;
+  auto now = unix_ms(std::chrono::system_clock::now());
+  for (const auto& row : impl_->sessions) {
+    // A row past its lifetime names nobody, so it adds no one's sessions.
+    if (!impl_->live(row.second, now) || !of_session(row.second)) continue;
+    if (!row.second.person.empty()) people.push_back(row.second.person);
+    else if (!row.second.email.empty()) mails.push_back(row.second.email);
+  }
+  auto among = [](const std::vector<std::string>& hashes, const std::string& h) {
+    bool hit = false;
+    for (const auto& one : hashes) hit = tokencache::Same(one, h) || hit;
+    return hit;
+  };
+  return impl_->find([&](const Impl::Held& h) {
+    return of_session(h) || (!h.person.empty() && among(people, h.person)) ||
+           (h.person.empty() && !h.email.empty() && among(mails, h.email));
+  });
+}
+
+std::vector<std::string> SessionIndex::created_at_or_before(const std::vector<std::string>& local_ids,
+                                                         std::int64_t cut_ms) const {
+  std::vector<std::string> out;
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  for (const std::string& id : local_ids) {
+    auto found = impl_->sessions.find(impl_->hash("saml-session-id", id));
+    // A row with no known start time counts as covered.
+    if (found == impl_->sessions.end() || found->second.created_ms <= 0 || found->second.created_ms <= cut_ms)
+      out.push_back(id);
+  }
+  return out;
 }
 
 bool SessionIndex::contains(const std::string& local_id) const {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto found = sessions_.find(local_id);
-  if (found == sessions_.end()) return false;
-  if (found->second.expires && unix_ms(*found->second.expires) <= unix_ms(std::chrono::system_clock::now())) return false;
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto found = impl_->sessions.find(slot);
+  if (found == impl_->sessions.end()) return false;
+  auto now = unix_ms(std::chrono::system_clock::now());
+  if (!impl_->live(found->second, now)) return false;
+  if (now - found->second.last_used_ms >= 60000) found->second.last_used_ms = now;
   return true;
 }
 
 std::optional<SessionRecord> SessionIndex::take(const std::string& local_id) {
-  std::lock_guard<std::mutex> lock(mu_);
-  auto found = sessions_.find(local_id);
-  if (found == sessions_.end()) return std::nullopt;
-  SessionRecord record = found->second;
-  drop_locked(local_id);
+  std::string slot = impl_->hash("saml-session-id", local_id);
+  std::lock_guard<std::mutex> lock(impl_->mu);
+  auto found = impl_->sessions.find(slot);
+  if (found == impl_->sessions.end()) return std::nullopt;
+  SessionRecord record;
+  bool opened = impl_->open(slot, found->second, record);
+  impl_->drop(slot);
+  if (!opened) return std::nullopt;
   return record;
 }
 
@@ -312,6 +467,8 @@ SessionRecord tracked_from(const std::string& local_id, const SamlLogin& login, 
 }
 
 std::string verify_compact_jws(const std::string& token, const std::vector<Json>& keys, Json& header_out, Json& payload_out) {
+  // A token over 1 MiB is refused before anything in it is decoded or parsed.
+  if (token.size() > (static_cast<size_t>(1) << 20)) throw Failure("signature", "the SET is longer than 1 MiB");
   std::vector<std::string> parts;
   size_t start = 0;
   for (size_t i = 0; i <= token.size(); i++) {
@@ -324,13 +481,16 @@ std::string verify_compact_jws(const std::string& token, const std::vector<Json>
   std::string header_raw = b64url_decode(parts[0], "header");
   std::string payload_raw = b64url_decode(parts[1], "payload");
   try {
-    header_out = parse_json(header_raw);
-    payload_out = parse_json(payload_raw);
+    header_out = parse_jose_json(header_raw);
+    payload_out = parse_jose_json(payload_raw);
   } catch (const Failure& failure) {
     throw Failure("signature", std::string("the SET's header or payload is not JSON: ") + failure.what());
   }
   if (header_out.type != Json::Type::Object || payload_out.type != Json::Type::Object) {
     throw Failure("signature", "the SET's header or payload is not a JSON object");
+  }
+  if (json_names::has_duplicate(header_raw) || json_names::has_duplicate(payload_raw)) {
+    throw Failure("signature", "the SET's header or payload names a member twice");
   }
   std::string alg = string_of(header_out.find("alg"));
   std::string kty = sigalg::jws_kty(alg);
@@ -386,6 +546,8 @@ void log_line(const ReceiverImpl& receiver, const std::string& level, const std:
 struct CallAnswer {
   int status = 0;
   Json body;
+  bool parsed = false;  // the body was JSON
+  size_t bytes = 0;     // the body's length as received
 };
 
 CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, const std::string& url, const Json* body) {
@@ -399,7 +561,8 @@ CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, c
   HttpResult answer = http_send(url, method, headers, payload, tls, "ssf");
   CallAnswer out;
   out.status = answer.status;
-  out.body = parse_body(answer.body);
+  out.body = parse_body(answer.body, true, &out.parsed);
+  out.bytes = answer.body.size();
   return out;
 }
 
@@ -673,19 +836,26 @@ Json ensure_stream(ReceiverImpl& receiver) {
 
 std::vector<std::string> sessions_for(ReceiverImpl& receiver, const std::string& event_type, const std::map<std::string, std::string>& subject) {
   if (event_type == event_uri("verification") || event_type == event_uri("stream_updated")) return {};
+  // Only CAEP session-revoked narrows to the session a complex subject
+  // names. Every other event is about the account: every session of its
+  // person (or email), and, when the subject names only a session, every
+  // session of the people that session belongs to.
   auto idp_session = subject.find("idp_session");
-  if (idp_session != subject.end() && !idp_session->second.empty()) {
-    auto found = receiver.index.by_idp_session(idp_session->second);
-    if (!found.empty() || event_type == event_uri("session_revoked")) return found;
-  }
+  bool has_session = idp_session != subject.end() && !idp_session->second.empty();
+  if (has_session && event_type == event_uri("session_revoked")) return receiver.index.by_idp_session(idp_session->second);
   auto person = subject.find("person");
   if (person != subject.end() && !person->second.empty()) return receiver.index.by_person(person->second);
   auto email = subject.find("email");
   if (email != subject.end() && !email->second.empty()) return receiver.index.by_email(email->second);
+  if (has_session) return receiver.index.by_account_of_idp_session(idp_session->second);
   return {};
 }
 
+// The clock tolerance a SET's time is given against a session's start.
+constexpr std::int64_t kSignalClockToleranceMs = 60000;
+
 void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::string& token) {
+  const std::int64_t arrived_ms = unix_ms(std::chrono::system_clock::now());
   std::vector<Json> keys = load_jwks(receiver, false);
   Json header;
   Json payload;
@@ -747,8 +917,21 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
       have_subject = true;
     }
     auto subject = have_subject ? subject_of(subject_source, issuer) : std::map<std::string, std::string>{};
-    auto sessions = sessions_for(receiver, field.first, subject);
-    bool ends = receiver.end_on.count(field.first) && receiver.end_on[field.first] && !sessions.empty();
+    // Only sessions that began at or before the event (the earlier of its
+    // iat and its arrival, plus the clock tolerance) are ended: a SET that
+    // arrives late does not end a sign-in made after it.
+    std::int64_t since_ms = arrived_ms;
+    const Json* iat = payload.find("iat");
+    if (iat && iat->type == Json::Type::Number && iat->num > 0 && iat->num * 1000 < static_cast<double>(since_ms))
+      since_ms = static_cast<std::int64_t>(iat->num * 1000);
+    auto sessions = receiver.index.created_at_or_before(sessions_for(receiver, field.first, subject),
+                                                        since_ms + kSignalClockToleranceMs);
+    bool ends = false;
+    {
+      std::lock_guard<std::mutex> lock(receiver.mu);
+      auto listed = receiver.end_on.find(field.first);
+      ends = listed != receiver.end_on.end() && listed->second && !sessions.empty();
+    }
     SignalEvent event;
     event.type = field.first;
     event.jti = jti;
@@ -757,14 +940,25 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
     event.subject = subject;
     event.payload_json = json_dump(body ? *body : Json());
     if (ends) {
+      // The library's own removals first, then the application's: a
+      // callback that throws cannot keep a row this receiver tracks.
+      // Each on its own: one that fails is logged and the rest still go, so
+      // on_end hears of every session already forgotten.
+      for (const std::string& local_id : sessions) {
+        try {
+          forget(receiver, local_id);
+        } catch (const std::exception& ex) {
+          log_line(receiver, "error", std::string("ssf: forgetting a tracked session failed: ") + ex.what());
+        } catch (...) {
+          log_line(receiver, "error", "ssf: forgetting a tracked session failed");
+        }
+      }
       try {
         if (receiver.on_end) receiver.on_end(sessions, event);
       } catch (const std::exception& ex) {
         log_line(receiver, "error", "ssf: onEndSessions threw for " + field.first + " (SET " + jti + " is still acknowledged): " + ex.what());
-        event.ended = false;
-      }
-      if (event.ended) {
-        for (const std::string& local_id : sessions) forget(receiver, local_id);
+      } catch (...) {
+        log_line(receiver, "error", "ssf: onEndSessions threw for " + field.first + " (SET " + jti + " is still acknowledged)");
       }
     }
     std::vector<std::function<void(SignalEvent&)>> handlers;
@@ -780,6 +974,8 @@ void handle_set(ReceiverImpl& receiver, const std::string& jti, const std::strin
         handler(event);
       } catch (const std::exception& ex) {
         log_line(receiver, "error", "ssf: a handler for " + field.first + " threw (SET " + jti + " is still acknowledged): " + ex.what());
+      } catch (...) {
+        log_line(receiver, "error", "ssf: a handler for " + field.first + " threw (SET " + jti + " is still acknowledged)");
       }
     }
   }
@@ -831,6 +1027,17 @@ bool poll_now(ReceiverImpl& receiver) {
     if (failed) throw cause;
     throw Failure("ssf", "the poll answered " + std::to_string(answer.status) + ": " + clip(json_dump(answer.body)));
   }
+  if (answer.body.type != Json::Type::Object) {
+    // A 200 answer that is not a JSON object (or names a member twice) carries
+    // no SETs this receiver reads: say so rather than poll on in silence. The
+    // line names only what kind of body it was and its length: a poll answer
+    // holds the SETs themselves, and none of their content is logged.
+    static const char* const kTypes[] = {"null", "a boolean", "a number", "a string", "an array", "an object"};
+    std::string kind = answer.parsed ? std::string("JSON ") + kTypes[static_cast<int>(answer.body.type)] : "not JSON";
+    log_line(receiver, "warn", "ssf: the poll answered 200 with a body that is not a usable JSON object (" + kind + ", " +
+                                   std::to_string(answer.bytes) + " bytes)");
+    return false;
+  }
   const Json* sets = answer.body.type == Json::Type::Object ? answer.body.find("sets") : nullptr;
   if (sets && sets->type == Json::Type::Object) {
     for (const auto& field : sets->fields) {
@@ -843,6 +1050,11 @@ bool poll_now(ReceiverImpl& receiver) {
         std::string kind = "invalid_request";
         if (const auto* failure = dynamic_cast<const Failure*>(&ex); failure && failure->kind == "signature") kind = "invalid_key";
         Json err = jobj({{"err", jstr(kind)}, {"description", jstr(ex.what())}});
+        std::lock_guard<std::mutex> lock(receiver.mu);
+        receiver.errs[field.first] = std::move(err);
+      } catch (...) {
+        log_line(receiver, "warn", std::string("ssf: SET ") + field.first + " refused: an unexpected error");
+        Json err = jobj({{"err", jstr("invalid_request")}, {"description", jstr("the receiver could not handle the SET")}});
         std::lock_guard<std::mutex> lock(receiver.mu);
         receiver.errs[field.first] = std::move(err);
       }
@@ -1113,6 +1325,7 @@ SignalsReceiver SignalsReceiver::create(ReceiverOptions options) {
   }
 #endif
   for (const std::string& item : default_ending_events()) core.end_on[item] = true;
+  for (const std::string& item : options.also_end_on) core.end_on[item] = true;
   core.subject_attribute = kDefaultSubject;
   core.description = options.description;
   core.poll_interval_ms = options.poll_interval_ms > 0 ? options.poll_interval_ms : 5000;
@@ -1141,6 +1354,11 @@ std::string SignalsReceiver::stream_id() const { return impl->core.stream_id(); 
 std::vector<std::string> SignalsReceiver::sessions_for_person(const std::string& person) const { return impl->core.index.by_person(person); }
 
 SessionIndex& SignalsReceiver::sessions() { return impl->core.index; }
+
+void SignalsReceiver::end_on(const std::string& event_type, bool ends) {
+  std::lock_guard<std::mutex> lock(impl->core.mu);
+  impl->core.end_on[event_type] = ends;
+}
 
 std::optional<std::string> SignalsReceiver::subject_error() const {
   std::lock_guard<std::mutex> lock(impl->core.mu);

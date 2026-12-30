@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -748,7 +749,7 @@ struct Transmitter {
     payload.set("iss", J::str(url));
     payload.set("aud", J::str(kSp));
     payload.set("jti", J::str(jti));
-    payload.set("iat", J::integer(1));
+    payload.set("iat", J::integer(static_cast<std::int64_t>(std::time(nullptr))));
     payload.set("sub_id", subject);
     payload.set("events", events);
     queue.emplace_back(jti, sign_set(payload, key ? key : g_tx_key));

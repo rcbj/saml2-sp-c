@@ -21,6 +21,8 @@
 //
 // The stub transmitter binds 127.0.0.1 on a port the kernel picks.
 
+#include <algorithm>
+
 #include "iya/saml.hpp"
 #include "internal.hpp"
 
@@ -35,7 +37,9 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <limits>
 #include <chrono>
+#include <ctime>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -255,6 +259,12 @@ class Transmitter {
   const std::string& url() const { return stub_.url(); }
 
   // The next GET of the configuration waits in the stub until release().
+  // From now on the discovery document names jwks_uri twice, the first time
+  // with an address that does not answer.
+  void repeat_in_discovery() { repeat_ = true; }
+  // From now on a poll answers 200 with a body that names "sets" twice.
+  void repeat_in_poll() { repeat_poll_ = true; }
+
   void hold_discovery() {
     std::lock_guard<std::mutex> lock(mu_);
     hold_ = true;
@@ -287,9 +297,11 @@ class Transmitter {
     return "";
   }
 
-  std::string put_set(const std::string& event_type, const std::string& sub_id_json) {
+  // iat_offset: seconds added to now for the SET's iat.
+  std::string put_set(const std::string& event_type, const std::string& sub_id_json, long iat_offset = 0) {
     std::string jti = iya::saml::new_id().substr(1);
-    std::string payload = "{\"iss\":\"" + url() + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":1,\"sub_id\":" + sub_id_json +
+    std::string iat = std::to_string(static_cast<long long>(std::time(nullptr)) + iat_offset);
+    std::string payload = "{\"iss\":\"" + url() + "\",\"aud\":\"my-app\",\"jti\":\"" + jti + "\",\"iat\":" + iat + ",\"sub_id\":" + sub_id_json +
                           ",\"events\":{\"" + event_type + "\":{\"event_timestamp\":1}}}";
     std::string signing = b64url("{\"alg\":\"RS256\",\"kid\":\"k1\",\"typ\":\"secevent+jwt\"}") + "." + b64url(payload);
     std::string token = signing + "." + b64url(iya::saml::rsa_sign_pkcs1(key_, signing, EVP_sha256()));
@@ -315,7 +327,8 @@ class Transmitter {
         cv_.notify_all();
         cv_.wait(lock, [this] { return released_; });
       }
-      reply.body = "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
+      reply.body = "{\"issuer\":\"" + base + "\"," + (repeat_ ? "\"jwks_uri\":\"" + base + "/nowhere\"," : std::string()) +
+                   "\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
                    "/ssf/stream\",\"add_subject_endpoint\":\"" + base + "/ssf/subjects/add\",\"remove_subject_endpoint\":\"" + base +
                    "/ssf/subjects/remove\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"]}";
       return reply;
@@ -358,7 +371,8 @@ class Transmitter {
         if (!sets.empty()) sets += ",";
         sets += "\"" + item.first + "\":\"" + item.second + "\"";
       }
-      reply.body = "{\"sets\":{" + sets + "},\"moreAvailable\":false}";
+      reply.body = repeat_poll_ ? "{\"sets\":{},\"sets\":{" + sets + "},\"moreAvailable\":false}"
+                                : "{\"sets\":{" + sets + "},\"moreAvailable\":false}";
       return reply;
     }
     if (request.path == "/ssf/subjects/add" || request.path == "/ssf/subjects/remove") {
@@ -382,6 +396,8 @@ class Transmitter {
   std::string jwk_;
   std::mutex mu_;
   std::condition_variable cv_;
+  std::atomic<bool> repeat_{false};
+  std::atomic<bool> repeat_poll_{false};
   bool hold_ = false;
   bool entered_ = false;
   bool released_ = false;
@@ -635,6 +651,67 @@ void test_revoked_one_person() {
   }
 }
 
+// An account-wide event whose subject is complex {user, session} ends every
+// session of the user, and one naming only a session ends every session of
+// that session's person; B is never touched.
+void test_account_event_complex() {
+  for (const char* event : {"account_disabled", "credential_compromise", "sessions_revoked"}) {
+    for (int only_session = 0; only_session < 2; only_session++) {
+      Transmitter tx;
+      Record record;
+      iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+      options.add_subjects = false;
+      auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+      receiver.start();
+      receiver.track("A-1", login_of("urn:uuid:alice", "IDP-A1"));
+      receiver.track("A-2", login_of("urn:uuid:alice", "IDP-A2"));
+      receiver.track("B-1", login_of("urn:uuid:bob", "IDP-B1"));
+      std::string user = "\"user\":{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() + "\",\"sub\":\"urn:uuid:alice\"},";
+      std::string subject = "{\"format\":\"complex\"," + (only_session ? std::string() : user) +
+                            "\"session\":{\"format\":\"opaque\",\"id\":\"IDP-A1\"}}";
+      std::string jti = tx.put_set(iya::saml::event_uri(event), subject);
+      receiver.poll_once();
+      receiver.poll_once();
+      {
+        std::lock_guard<std::mutex> lock(record.mu);
+        std::vector<std::string> ended = record.ended;
+        std::sort(ended.begin(), ended.end());
+        expect(ended == (std::vector<std::string>{"A-1", "A-2"}),
+               std::string(event) + (only_session ? " naming a session" : " with a complex subject") +
+                   " ended every session of the person");
+      }
+      expect(tx.acked(jti), "the SET was acknowledged");
+      expect(receiver.sessions().contains("B-1"), "B is still signed in");
+      receiver.stop();
+      if (g_failed) return;
+    }
+  }
+}
+
+// A SET that arrives late ends only the sessions that began at or before its
+// iat plus 60 s: a sign-in made after it stays.
+void test_late_set_keeps_later_sign_in() {
+  Transmitter tx;
+  Record record;
+  iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+  options.add_subjects = false;
+  auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("L-1", login_of("urn:uuid:lena", "IDP-L1"));
+  std::string person = "{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() + "\",\"sub\":\"urn:uuid:lena\"}";
+  std::string late = tx.put_set(iya::saml::event_uri("account_disabled"), person, -120);
+  receiver.poll_once();
+  receiver.poll_once();
+  expect(tx.acked(late), "the late SET was acknowledged");
+  expect(receiver.sessions().contains("L-1"), "a sign-in after a late SET's iat stays");
+  std::string now = tx.put_set(iya::saml::event_uri("account_disabled"), person);
+  receiver.poll_once();
+  receiver.poll_once();
+  expect(tx.acked(now), "the SET was acknowledged");
+  expect(!receiver.sessions().contains("L-1"), "a SET issued after the sign-in ends it");
+  receiver.stop();
+}
+
 // One index, eight threads: each adds its own sessions, finds them, takes some
 // and removes others, while all the threads search. Nothing is lost or crossed.
 void test_session_index() {
@@ -681,7 +758,195 @@ void test_session_index() {
   }
 }
 
+// docs/token-cache.md: the envelope, the replay cache's hashed keys, the
+// index's lifetimes, redaction and the hardening helper.
+void tc_envelope() {
+  using namespace iya::saml::tokencache;
+  SecretKey key = SecretKey::Random();
+  SecretKey other = SecretKey::Random();
+  std::string a = Seal(key, "memory", "saml-session", "slot-1", "secret");
+  std::string b = Seal(key, "memory", "saml-session", "slot-1", "secret");
+  expect(a != b, "two seals of one value differ");
+  expect(a.find("secret") == std::string::npos, "the envelope does not carry the value");
+  std::string out;
+  expect(Open(key, "saml-session", "slot-1", a, out) && out == "secret", "the envelope opens");
+  expect(!Open(key, "saml-session", "slot-2", a, out), "not under another slot");
+  expect(!Open(key, "saml-replay", "slot-1", a, out), "not under another namespace");
+  expect(!Open(other, "saml-session", "slot-1", a, out), "not under another key");
+  std::string changed = a;
+  changed[changed.size() - 4] = changed[changed.size() - 4] == 'A' ? 'B' : 'A';
+  expect(!Open(key, "saml-session", "slot-1", changed, out), "a changed envelope does not open");
+}
+
+void tc_replay_cache() {
+  iya::saml::ReplayCache cache(4);
+  auto later = iya::saml::unix_ms(std::chrono::system_clock::now()) + 60000;
+  cache.check_and_record("https://idp.example _a1", later);
+  bool refused = false;
+  try {
+    cache.check_and_record("https://idp.example _a1", later);
+  } catch (const iya::saml::Failure& failure) {
+    refused = std::string(failure.kind) == "replay";
+  }
+  expect(refused, "the second use is a replay");
+  cache.check_and_record("https://other.example _a1", later);
+}
+
+void tc_index_lifetimes() {
+  iya::saml::SessionIndex index;
+  iya::saml::SessionRecord record;
+  record.local_id = "L-1";
+  record.person = "urn:uuid:alice";
+  record.email = "Alice@Example.com";
+  record.idp_session = "IDP-1";
+  index.add(record);
+  expect(index.contains("L-1"), "found");
+  expect(index.by_email("alice@example.com") == std::vector<std::string>{"L-1"}, "by email, folded");
+  auto taken = index.take("L-1");
+  expect(taken && taken->person == "urn:uuid:alice" && taken->idp_session == "IDP-1", "take gives the record back");
+  expect(!index.contains("L-1"), "taken is gone");
+  index.add(record);
+  index.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  expect(!index.contains("L-1") && index.by_person("urn:uuid:alice").empty(), "past the absolute lifetime");
+  index.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(0));
+  index.add(record);
+  expect(index.contains("L-1"), "both lifetimes off");
+  // 18446744073709552 s is 2^64 ms and 384 ms: unclamped, the product
+  // wraps to 384 ms, and the row would be gone after half a second.
+  index.set_lifetimes(std::chrono::seconds(18446744073709552LL), std::chrono::seconds(18446744073709552LL));
+  index.add(record);
+  std::this_thread::sleep_for(std::chrono::milliseconds(600));
+  expect(index.contains("L-1"), "a huge lifetime is clamped, not overflowed");
+  bool refused = false;
+  try {
+    index.set_lifetimes(std::chrono::seconds(-1), std::chrono::seconds(0));
+  } catch (const iya::saml::Failure&) {
+    refused = true;
+  }
+  expect(refused && index.contains("L-1"), "a negative lifetime is refused and changes nothing");
+  // An expired row of an IdP session names nobody: it adds no one's sessions.
+  iya::saml::SessionIndex other(1000);
+  iya::saml::SessionRecord old_row;
+  old_row.local_id = "O-old";
+  old_row.person = "urn:uuid:olga";
+  old_row.idp_session = "IDP-O";
+  other.add(old_row);
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(0));
+  iya::saml::SessionRecord fresh;
+  fresh.local_id = "O-new";
+  fresh.person = "urn:uuid:olga";
+  other.add(fresh);
+  other.set_lifetimes(std::chrono::seconds(0), std::chrono::seconds(1));
+  expect(other.by_account_of_idp_session("IDP-O").empty(), "an expired row adds no one's sessions");
+}
+
+void tc_redaction() {
+  iya::saml::KeyPair pair;
+  pair.private_key_pem = "-----BEGIN PRIVATE KEY-----\nsecretbytes\n-----END PRIVATE KEY-----\n";
+  pair.fingerprint_sha256 = "ab:cd";
+  std::ostringstream out;
+  out << pair;
+  expect(out.str().find("secretbytes") == std::string::npos && out.str().find("<redacted>") != std::string::npos, "the key is redacted");
+}
+
+void tc_hardening() {
+  iya::saml::harden_process(iya::saml::kHardenNoCoreFiles);
+}
+
+// Eight threads add, look up and end sessions of their own people for ten
+// rounds started together; a person's lookup never names another's session.
+void tc_concurrency_sealed_index() {
+  for (int round = 0; round < 10 && !g_failed; round++) {
+    iya::saml::SessionIndex index;
+    const int kThreads = 8;
+    Barrier start(kThreads);
+    std::atomic<int> wrong{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; t++) {
+      threads.emplace_back([&, t] {
+        std::string me = "p" + std::to_string(t);
+        start.wait();
+        for (int i = 0; i < 50; i++) {
+          iya::saml::SessionRecord record;
+          record.local_id = me + "-" + std::to_string(i);
+          record.person = me;
+          record.idp_session = me + "-idp";
+          index.add(record);
+          for (const std::string& id : index.by_idp_session(me + "-idp")) {
+            if (id.compare(0, me.size() + 1, me + "-") != 0) wrong++;
+          }
+          if (i % 2) index.remove(record.local_id);
+        }
+      });
+    }
+    for (auto& thread : threads) thread.join();
+    expect(wrong == 0, "a lookup named another person's session");
+    for (int t = 0; t < kThreads; t++) {
+      expect(index.by_person("p" + std::to_string(t)).size() == 25, "each person keeps 25 sessions");
+    }
+  }
+}
+
 }  // namespace
+
+// A transmitter answer that names a member twice is refused: start() fails
+// on such a discovery document, and succeeds on the same document without the
+// repeat.
+void test_repeated_member_refused() {
+  Transmitter tx;
+  Record record;
+  {
+    auto receiver = iya::saml::SignalsReceiver::create(options_for(tx, record, 60000));
+    receiver.start();
+    expect(!receiver.stream_id().empty(), "start succeeds on a discovery document without a repeated member");
+    receiver.stop();
+  }
+  tx.repeat_in_discovery();
+  auto receiver = iya::saml::SignalsReceiver::create(options_for(tx, record, 60000));
+  std::string error;
+  try {
+    receiver.start();
+  } catch (const std::exception& ex) {
+    error = ex.what();
+  }
+  expect(!error.empty(), "start accepted a discovery document that names jwks_uri twice");
+  receiver.stop();
+}
+
+// A 200 poll answer that is not a usable JSON object is logged, and no SET in
+// it is handled.
+void test_unusable_poll_answer_is_logged() {
+  Transmitter tx;
+  Record record;
+  iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+  options.add_subjects = false;
+  auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("A-1", login_of("urn:uuid:alice", "IDP-A1"));
+  tx.repeat_in_poll();
+  std::string complex_a1 = "{\"format\":\"complex\",\"user\":{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() +
+                           "\",\"sub\":\"urn:uuid:alice\"},\"session\":{\"format\":\"opaque\",\"id\":\"IDP-A1\"}}";
+  tx.put_set(iya::saml::event_uri("session_revoked"), complex_a1);
+  receiver.poll_once();
+  receiver.stop();
+  std::lock_guard<std::mutex> lock(record.mu);
+  expect(record.ended.empty(), "a SET in a poll answer that names sets twice was handled");
+  bool logged = false;
+  for (const auto& line : record.lines) {
+    if (line.find("not a usable JSON object") == std::string::npos) continue;
+    logged = true;
+    // Nothing of the body is in the line: not its members, not the SET.
+    for (const char* part : {"sets", "moreAvailable", "eyJ", "alice", "{", "\""}) {
+      expect(line.find(part) == std::string::npos, std::string("the log line carries part of the poll body (") + part + "): " + line);
+    }
+    expect(line.find("not JSON") != std::string::npos && line.find(" bytes)") != std::string::npos,
+           "the log line does not name the body's kind and length: " + line);
+  }
+  expect(logged, "the unusable poll answer was not logged");
+}
 
 int main(int argc, char** argv) {
   if (argc < 2) {
@@ -694,7 +959,17 @@ int main(int argc, char** argv) {
     else if (name == "concurrency_ssf_stop_during_start") test_stop_during_start();
     else if (name == "concurrency_ssf_poll_versus_stop") test_poll_versus_stop();
     else if (name == "concurrency_ssf_revoked_one_person") test_revoked_one_person();
+    else if (name == "concurrency_ssf_account_event_complex") test_account_event_complex();
     else if (name == "concurrency_session_index") test_session_index();
+    else if (name == "tc_envelope") tc_envelope();
+    else if (name == "tc_replay_cache") tc_replay_cache();
+    else if (name == "tc_index_lifetimes") tc_index_lifetimes();
+    else if (name == "tc_redaction") tc_redaction();
+    else if (name == "tc_hardening") tc_hardening();
+    else if (name == "tc_concurrency_sealed_index") tc_concurrency_sealed_index();
+    else if (name == "ssf_late_set_keeps_later_sign_in") test_late_set_keeps_later_sign_in();
+    else if (name == "ssf_repeated_member_refused") test_repeated_member_refused();
+    else if (name == "ssf_unusable_poll_answer_is_logged") test_unusable_poll_answer_is_logged();
     else {
       std::cerr << "unknown case " << name << "\n";
       return 2;

@@ -98,6 +98,8 @@ class Signer {
   // XML Signature: the SignatureMethod URIs this key signs with, the default first.
   std::vector<std::string> xml_methods() const;
   std::string default_xml_method() const;
+  // Throws KeyError unless xml_methods() lists method_uri.
+  void check_xml_method(const std::string& method_uri) const;
   // The SignatureValue octets (ECDSA as r || s, XML Signature 1.1).
   std::vector<unsigned char> sign_xml(const std::string& method_uri, const void* data, size_t len) const;
 

@@ -4,13 +4,78 @@ title: Signature and encryption algorithms
 
 # Signature and encryption algorithms
 
+## Which library carries each algorithm
+
+Every algorithm below has one row in `src/crypto_table.cpp`, the only place a provider is chosen. **standard** is a released, widely used library: [libjwt](https://github.com/benmcollins/libjwt) 3.8.0 (MPL-2.0) for JWS, and [xmlsec1](https://www.aleksey.com/xmlsec/) 1.3.14 (MIT) with its OpenSSL backend for XML Signature and XML Encryption. **iya** is this library's own code on OpenSSL 3.5, kept for what no released standard library carries yet (RSASSA-PSS JWS, post-quantum and composite JWS, ML-KEM key transport with HKDF, SLH-DSA-SHAKE XML signing). Moving a row is a one-line change once the release in its last column exists and the vectors in `tests/vectors` pass on it; `crypto_table_tests TestEveryIyaRowNamesWhatItWaitsFor` prints that list.
+
+The rules are this library's whichever provider runs: the key comes from the identity provider's metadata or the transmitter's JWKS by `kid`, never from the message; RSA keys of 2048 bits or more; `none` and HMAC on a Security Event Token are refused before any provider is asked, and so is `rsa-1_5` key transport; base64url segments are decoded strictly; an XML signature has exactly one Reference, to the element being consumed, by a same-document ID that no other element of the document carries, with only the listed transforms; post-quantum XML signatures require the empty context; and every decryption failure is the one error. PSS (`PS256`, `PS384`, `PS512`) is verified by this library's code with salt length equal to the hash length. A compact token longer than 1 MiB is refused on every row, before either provider is asked; libjwt's own JSON limits (jansson's) apply in addition on the standard rows only, and this library's JSON parser reads the header and payload on both: a member named twice is refused, and JSON nesting is limited to 64 levels. The transmitter's answers (discovery, the JWKS, polls) are read the same way.
+
+The HTTP-Redirect binding's signature (`SigAlg` and `Signature` over the query string, SAML Bindings section 3.4.4.1) is not an XML Signature, so no XML Signature library carries it: this library's own code verifies it (`sigalg::verify_xml` on OpenSSL 3.5), with the same SignatureMethod list, key rules and metadata key as the XML rows.
+
+| Algorithm | Use | Provider | Library | Moves to the standard library with |
+|---|---|---|---|---|
+| `RS256` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `RS384` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `RS512` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `PS256` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `PS384` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `PS512` | JWS, verified | iya | OpenSSL | a libjwt release that verifies RSASSA-PSS with the salt length fixed to the hash length (RFC 7518 section 3.5) |
+| `ES256` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES384` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES512` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `ES256K` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `EdDSA` | JWS, verified | standard | libjwt 3.8.0 | — |
+| `Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with the RFC 9864 fully-specified name Ed25519 |
+| `ML-DSA-44` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `ML-DSA-65` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `ML-DSA-87` | JWS, verified | iya | OpenSSL | a libjwt release with ML-DSA (RFC 9964) on by default, not behind the experimental WITH_ML_DSA |
+| `SLH-DSA-SHA2-128s` | JWS, verified | iya | OpenSSL | a libjwt release with SLH-DSA in JOSE (draft-ietf-cose-sphincs-plus) |
+| `SLH-DSA-SHAKE-128s` | JWS, verified | iya | OpenSSL | a libjwt release with SLH-DSA in JOSE (draft-ietf-cose-sphincs-plus) |
+| `ML-DSA-44-ES256` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-ES256` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-ES384` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-87-ES384` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-44-Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-65-Ed25519` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `ML-DSA-87-Ed448` | JWS, verified | iya | OpenSSL | a libjwt release with draft-ietf-jose-pq-composite-sigs |
+| `rsa-sha256` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `rsa-sha384` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `rsa-sha512` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `ecdsa-sha256` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `ecdsa-sha384` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-44` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-65` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-87` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `slh-dsa-sha2-128s` | XML Signature, verified | standard | xmlsec1 1.3.14 | — |
+| `rsa-sha256` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `rsa-sha384` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `rsa-sha512` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ecdsa-sha256` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ecdsa-sha384` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ecdsa-sha512` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-44` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-65` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `ml-dsa-87` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `slh-dsa-sha2-128s` | XML Signature, signed | standard | xmlsec1 1.3.14 | — |
+| `slh-dsa-shake-128s` | XML Signature, signed | iya | OpenSSL | an xmlsec1 release with the SLH-DSA-SHAKE methods of draft-eastlake-rfc9231bis-xmlsec-uris |
+| `rsa-oaep` | XML Encryption, content key | standard | xmlsec1 1.3.14 | — |
+| `rsa-oaep-mgf1p` | XML Encryption, content key | standard | xmlsec1 1.3.14 | — |
+| `kw-aes256` | XML Encryption, content key | standard | xmlsec1 1.3.14 | — |
+| `ml-kem-512` | XML Encryption, content key | iya | OpenSSL | an xmlsec1 release with ML-KEM followed by the HKDF KeyDerivationMethod (xmlsec1 1.3.14 uses the ML-KEM shared secret as the content key; iya-sts derives the content key from it with HKDF) |
+| `ml-kem-768` | XML Encryption, content key | iya | OpenSSL | an xmlsec1 release with ML-KEM followed by the HKDF KeyDerivationMethod (xmlsec1 1.3.14 uses the ML-KEM shared secret as the content key; iya-sts derives the content key from it with HKDF) |
+| `ml-kem-1024` | XML Encryption, content key | iya | OpenSSL | an xmlsec1 release with ML-KEM followed by the HKDF KeyDerivationMethod (xmlsec1 1.3.14 uses the ML-KEM shared secret as the content key; iya-sts derives the content key from it with HKDF) |
+| `aes256-gcm` | XML Encryption, content | standard | xmlsec1 1.3.14 | — |
+| `aes128-gcm` | XML Encryption, content | standard | xmlsec1 1.3.14 | — |
+| `aes256-cbc` | XML Encryption, content | standard | xmlsec1 1.3.14 | — |
+| `aes128-cbc` | XML Encryption, content | standard | xmlsec1 1.3.14 | — |
+
 ## Signature algorithms
 
 What the library verifies, then what it signs. What it decrypts is under [Encryption algorithms](#encryption-algorithms).
 
 ### Verified
 
-`src/sigalg.cpp` verifies every signature an iya-sts identity provider can put on what this library receives, on OpenSSL. The verifier chooses the algorithm from its own list and the key, never from the token alone. JWS rows are Security Event Tokens on the Shared Signals stream (`SignalsReceiver`, C `iya_saml_verify_jws`). XML Signature rows are the signed Response, Assertion and ArtifactResponse that `acs` receives (and `iya_saml_signature_verifies`).
+`src/sigalg.cpp` and `src/xml.cpp` verify every signature an iya-sts identity provider can put on what this library receives, through the provider [the table above](#which-library-carries-each-algorithm) names. The verifier chooses the algorithm from its own list and the key, never from the token alone. JWS rows are Security Event Tokens on the Shared Signals stream (`SignalsReceiver`, C `iya_saml_verify_jws`). XML Signature rows are the signed Response, Assertion and ArtifactResponse that `acs` receives (and `iya_saml_signature_verifies`).
 
 | Algorithm | Kind | Verified on | Notes |
 |---|---|---|---|
