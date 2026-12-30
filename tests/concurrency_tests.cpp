@@ -258,6 +258,8 @@ class Transmitter {
   // From now on the discovery document names jwks_uri twice, the first time
   // with an address that does not answer.
   void repeat_in_discovery() { repeat_ = true; }
+  // From now on a poll answers 200 with a body that names "sets" twice.
+  void repeat_in_poll() { repeat_poll_ = true; }
 
   void hold_discovery() {
     std::lock_guard<std::mutex> lock(mu_);
@@ -363,7 +365,8 @@ class Transmitter {
         if (!sets.empty()) sets += ",";
         sets += "\"" + item.first + "\":\"" + item.second + "\"";
       }
-      reply.body = "{\"sets\":{" + sets + "},\"moreAvailable\":false}";
+      reply.body = repeat_poll_ ? "{\"sets\":{},\"sets\":{" + sets + "},\"moreAvailable\":false}"
+                                : "{\"sets\":{" + sets + "},\"moreAvailable\":false}";
       return reply;
     }
     if (request.path == "/ssf/subjects/add" || request.path == "/ssf/subjects/remove") {
@@ -388,6 +391,7 @@ class Transmitter {
   std::mutex mu_;
   std::condition_variable cv_;
   std::atomic<bool> repeat_{false};
+  std::atomic<bool> repeat_poll_{false};
   bool hold_ = false;
   bool entered_ = false;
   bool released_ = false;
@@ -713,6 +717,31 @@ void test_repeated_member_refused() {
   receiver.stop();
 }
 
+// A 200 poll answer that is not a usable JSON object is logged, and no SET in
+// it is handled.
+void test_unusable_poll_answer_is_logged() {
+  Transmitter tx;
+  Record record;
+  iya::saml::ReceiverOptions options = options_for(tx, record, 60000);
+  options.add_subjects = false;
+  auto receiver = iya::saml::SignalsReceiver::create(std::move(options));
+  receiver.start();
+  receiver.track("A-1", login_of("urn:uuid:alice", "IDP-A1"));
+  tx.repeat_in_poll();
+  std::string complex_a1 = "{\"format\":\"complex\",\"user\":{\"format\":\"iss_sub\",\"iss\":\"" + tx.url() +
+                           "\",\"sub\":\"urn:uuid:alice\"},\"session\":{\"format\":\"opaque\",\"id\":\"IDP-A1\"}}";
+  tx.put_set(iya::saml::event_uri("session_revoked"), complex_a1);
+  receiver.poll_once();
+  receiver.stop();
+  std::lock_guard<std::mutex> lock(record.mu);
+  expect(record.ended.empty(), "a SET in a poll answer that names sets twice was handled");
+  bool logged = false;
+  for (const auto& line : record.lines) {
+    if (line.find("not a usable JSON object") != std::string::npos) logged = true;
+  }
+  expect(logged, "the unusable poll answer was not logged");
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::cerr << "case name required\n";
@@ -726,6 +755,7 @@ int main(int argc, char** argv) {
     else if (name == "concurrency_ssf_revoked_one_person") test_revoked_one_person();
     else if (name == "concurrency_session_index") test_session_index();
     else if (name == "ssf_repeated_member_refused") test_repeated_member_refused();
+    else if (name == "ssf_unusable_poll_answer_is_logged") test_unusable_poll_answer_is_logged();
     else {
       std::cerr << "unknown case " << name << "\n";
       return 2;

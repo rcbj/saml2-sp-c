@@ -839,6 +839,13 @@ bool poll_now(ReceiverImpl& receiver) {
     if (failed) throw cause;
     throw Failure("ssf", "the poll answered " + std::to_string(answer.status) + ": " + clip(json_dump(answer.body)));
   }
+  if (answer.body.type != Json::Type::Object) {
+    // A 200 answer that is not a JSON object (or names a member twice) carries
+    // no SETs this receiver reads: say so rather than poll on in silence.
+    log_line(receiver, "warn", "ssf: the poll answered 200 with a body that is not a usable JSON object: " +
+                                   clip(answer.body.type == Json::Type::String ? answer.body.text : json_dump(answer.body)));
+    return false;
+  }
   const Json* sets = answer.body.type == Json::Type::Object ? answer.body.find("sets") : nullptr;
   if (sets && sets->type == Json::Type::Object) {
     for (const auto& field : sets->fields) {
