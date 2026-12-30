@@ -284,10 +284,10 @@ void TestDuplicateMemberNameIsRefused() {
       for (int i = 0; i < 70; i++) deep += "}";
       for (const std::string& bad : {std::string("\v{\"jti\":\"one\",\"jti\":\"two\"}"),
                                      std::string("{\"jti\":\"one\",\f\"jti\":\"two\"}"),
-                                     std::string("{\"jti\":\"one\",\"jti\":\"\\ud800\"}"),
-                                     std::string("{\"x\":\"\\udc00\",\"jti\":\"one\",\"jti\":\"two\"}"), deep}) {
+                                     std::string("{\"\\ud800\\u0061\":1,\"\\ud800\\u0062\":2}"),
+                                     std::string("{\"a\":\"\\udc00\"}"), deep}) {
         check(!verify_set(jws_forge::sign(alg, key, header, bad), key.jwks).ok,
-              std::string(alg) + ": a payload naming a member twice verified: " + bad.substr(0, 60));
+              std::string(alg) + ": a payload this library refuses verified: " + bad.substr(0, 60));
       }
       std::string spaced = "{\"iss\":\"https://forge.example\",\t\"jti\":\"one\"}\r\n";
       Outcome ws = verify_set(jws_forge::sign(alg, key, header, spaced), key.jwks);
@@ -308,12 +308,18 @@ void TestDeepNestingIsRefused() {
         "a header of 100,000 open brackets verified");
   check(!verify_set(jws_forge::sign("ML-DSA-44", key, header, "{\"a\":" + brackets + "}"), key.jwks).ok,
         "a payload of 100,000 open brackets verified");
-  std::string at64;
-  for (int i = 0; i < 63; i++) at64 += "{\"a\":";
-  at64 += "1";
-  for (int i = 0; i < 63; i++) at64 += "}";
-  Outcome ok = verify_set(jws_forge::sign("ML-DSA-44", key, header, at64), key.jwks);
-  check(ok.ok, "a payload nested 63 levels does not verify: " + ok.message);
+  // levels objects, one inside the next, the outermost the payload itself.
+  auto nested = [](int levels) {
+    std::string text;
+    for (int i = 0; i < levels - 1; i++) text += "{\"a\":";
+    text += "{\"iss\":\"https://forge.example\"}";
+    for (int i = 0; i < levels - 1; i++) text += "}";
+    return text;
+  };
+  Outcome at64 = verify_set(jws_forge::sign("ML-DSA-44", key, header, nested(64)), key.jwks);
+  check(at64.ok, "a payload nested 64 levels does not verify: " + at64.message);
+  check(!verify_set(jws_forge::sign("ML-DSA-44", key, header, nested(65)), key.jwks).ok,
+        "a payload nested 65 levels verified");
 }
 
 // The standard XML provider, handed a key it cannot use, refuses: verify

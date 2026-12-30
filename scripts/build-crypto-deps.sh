@@ -43,6 +43,9 @@ OPENSSL_CMAKE=""
 OPENSSL_RPATH=""
 OPENSSL_CONFIGURE="--with-openssl"
 if [ -n "${OPENSSL_PREFIX:-}" ]; then
+  case "$OPENSSL_PREFIX" in
+    *[[:space:]]*) echo "build-crypto-deps.sh: OPENSSL_PREFIX must not contain white space" >&2; exit 1 ;;
+  esac
   [ -d "$OPENSSL_PREFIX/include/openssl" ] || { echo "build-crypto-deps.sh: no OpenSSL headers in $OPENSSL_PREFIX" >&2; exit 1; }
   OPENSSL_CMAKE="-DOPENSSL_ROOT_DIR=$OPENSSL_PREFIX"
   # The built libraries find that OpenSSL at run time through an rpath, so

@@ -89,10 +89,12 @@ Json jobj(std::vector<std::pair<std::string, Json>> fields) {
 
 std::string clip(const std::string& text) { return text.size() > 300 ? text.substr(0, 300) : text; }
 
-Json parse_body(const std::string& body) {
+// unique_names: a member named twice is refused, as in a JOSE header. Every
+// answer from the transmitter (discovery, the JWKS, polls) is read that way.
+Json parse_body(const std::string& body, bool unique_names) {
   if (body.empty()) return Json();
   try {
-    return parse_json(body);
+    return unique_names ? parse_jose_json(body) : parse_json(body);
   } catch (const Failure&) {
     return jstr(body);
   }
@@ -405,7 +407,7 @@ CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, c
   HttpResult answer = http_send(url, method, headers, payload, tls, "ssf");
   CallAnswer out;
   out.status = answer.status;
-  out.body = parse_body(answer.body);
+  out.body = parse_body(answer.body, true);
   return out;
 }
 
