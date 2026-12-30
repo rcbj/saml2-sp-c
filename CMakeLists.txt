@@ -206,7 +206,8 @@ set(CONCURRENCY_CASES
   concurrency_ssf_poll_versus_stop
   concurrency_ssf_revoked_one_person
   concurrency_session_index
-  ssf_repeated_member_refused)
+  ssf_repeated_member_refused
+  ssf_unusable_poll_answer_is_logged)
 foreach(name ${CONCURRENCY_CASES})
   add_test(NAME ${name} COMMAND concurrency_tests ${name})
   set_tests_properties(${name} PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR} TIMEOUT 180)

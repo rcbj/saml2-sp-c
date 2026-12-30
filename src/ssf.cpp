@@ -91,10 +91,15 @@ std::string clip(const std::string& text) { return text.size() > 300 ? text.subs
 
 // unique_names: a member named twice is refused, as in a JOSE header. Every
 // answer from the transmitter (discovery, the JWKS, polls) is read that way.
-Json parse_body(const std::string& body, bool unique_names) {
+// parsed says whether body was JSON at all; when it was not, the answer is
+// its text as a string.
+Json parse_body(const std::string& body, bool unique_names, bool* parsed = nullptr) {
+  if (parsed) *parsed = false;
   if (body.empty()) return Json();
   try {
-    return unique_names ? parse_jose_json(body) : parse_json(body);
+    Json out = unique_names ? parse_jose_json(body) : parse_json(body);
+    if (parsed) *parsed = true;
+    return out;
   } catch (const Failure&) {
     return jstr(body);
   }
@@ -394,6 +399,8 @@ void log_line(const ReceiverImpl& receiver, const std::string& level, const std:
 struct CallAnswer {
   int status = 0;
   Json body;
+  bool parsed = false;  // the body was JSON
+  size_t bytes = 0;     // the body's length as received
 };
 
 CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, const std::string& url, const Json* body) {
@@ -407,7 +414,8 @@ CallAnswer call_transmitter(ReceiverImpl& receiver, const std::string& method, c
   HttpResult answer = http_send(url, method, headers, payload, tls, "ssf");
   CallAnswer out;
   out.status = answer.status;
-  out.body = parse_body(answer.body, true);
+  out.body = parse_body(answer.body, true, &out.parsed);
+  out.bytes = answer.body.size();
   return out;
 }
 
@@ -838,6 +846,17 @@ bool poll_now(ReceiverImpl& receiver) {
     receiver.errs = std::move(set_errs);
     if (failed) throw cause;
     throw Failure("ssf", "the poll answered " + std::to_string(answer.status) + ": " + clip(json_dump(answer.body)));
+  }
+  if (answer.body.type != Json::Type::Object) {
+    // A 200 answer that is not a JSON object (or names a member twice) carries
+    // no SETs this receiver reads: say so rather than poll on in silence. The
+    // line names only what kind of body it was and its length: a poll answer
+    // holds the SETs themselves, and none of their content is logged.
+    static const char* const kTypes[] = {"null", "a boolean", "a number", "a string", "an array", "an object"};
+    std::string kind = answer.parsed ? std::string("JSON ") + kTypes[static_cast<int>(answer.body.type)] : "not JSON";
+    log_line(receiver, "warn", "ssf: the poll answered 200 with a body that is not a usable JSON object (" + kind + ", " +
+                                   std::to_string(answer.bytes) + " bytes)");
+    return false;
   }
   const Json* sets = answer.body.type == Json::Type::Object ? answer.body.find("sets") : nullptr;
   if (sets && sets->type == Json::Type::Object) {
