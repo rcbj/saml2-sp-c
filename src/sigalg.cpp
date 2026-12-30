@@ -3,6 +3,9 @@
 
 #include "sigalg.hpp"
 
+#include "crypto_table.hpp"
+#include "jose_std.hpp"
+
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
@@ -74,8 +77,26 @@ void require_pq(const std::string& alg) {
   }
 }
 
-// RSA
+bool digest_verify(EVP_PKEY* key, const EVP_MD* md, int rsa_padding, const unsigned char* data, size_t len,
+                   const unsigned char* sig, size_t sig_len) {
+  std::unique_ptr<EVP_MD_CTX, MdCtxFree> ctx(EVP_MD_CTX_new());
+  if (!ctx) return false;
+  EVP_PKEY_CTX* pctx = nullptr;
+  if (EVP_DigestVerifyInit(ctx.get(), &pctx, md, nullptr, key) != 1) return false;
+  if (rsa_padding == RSA_PKCS1_PSS_PADDING) {
+    if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) != 1 ||
+        EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) != 1 ||
+        EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) != 1) {
+      return false;
+    }
+  } else if (rsa_padding == RSA_PKCS1_PADDING) {
+    if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) != 1) return false;
+  }
+  return EVP_DigestVerify(ctx.get(), sig, sig_len, data, len) == 1;
+}
 
+// The RSA public key of a JWK: an odd exponent other than 1 and a modulus of
+// 2048 bits or more, or none.
 Pkey rsa_key(const Jwk& jwk) {
   Bytes n;
   Bytes e;
@@ -100,24 +121,6 @@ Pkey rsa_key(const Jwk& jwk) {
   BN_free(bn);
   BN_free(be);
   return Pkey(key);
-}
-
-bool digest_verify(EVP_PKEY* key, const EVP_MD* md, int rsa_padding, const unsigned char* data, size_t len,
-                   const unsigned char* sig, size_t sig_len) {
-  std::unique_ptr<EVP_MD_CTX, MdCtxFree> ctx(EVP_MD_CTX_new());
-  if (!ctx) return false;
-  EVP_PKEY_CTX* pctx = nullptr;
-  if (EVP_DigestVerifyInit(ctx.get(), &pctx, md, nullptr, key) != 1) return false;
-  if (rsa_padding == RSA_PKCS1_PSS_PADDING) {
-    if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PSS_PADDING) != 1 ||
-        EVP_PKEY_CTX_set_rsa_mgf1_md(pctx, md) != 1 ||
-        EVP_PKEY_CTX_set_rsa_pss_saltlen(pctx, RSA_PSS_SALTLEN_DIGEST) != 1) {
-      return false;
-    }
-  } else if (rsa_padding == RSA_PKCS1_PADDING) {
-    if (EVP_PKEY_CTX_set_rsa_padding(pctx, RSA_PKCS1_PADDING) != 1) return false;
-  }
-  return EVP_DigestVerify(ctx.get(), sig, sig_len, data, len) == 1;
 }
 
 // ECDSA
@@ -164,19 +167,6 @@ void require_curve(const Curve& curve, const std::string& alg) {
   EC_GROUP* group = nid == NID_undef ? nullptr : EC_GROUP_new_by_curve_name(nid);
   if (!group) throw Unavailable(alg + " needs the " + curve.jose + " curve, which this OpenSSL (" + openssl_runtime() + ") does not have");
   EC_GROUP_free(group);
-}
-
-Pkey ec_key(const Curve& curve, const Jwk& jwk) {
-  Bytes x;
-  Bytes y;
-  if (!b64url(jwk.x, x) || !b64url(jwk.y, y)) return nullptr;
-  if (x.size() != static_cast<size_t>(curve.field) || y.size() != static_cast<size_t>(curve.field)) return nullptr;
-  Bytes point;
-  point.reserve(1 + x.size() + y.size());
-  point.push_back(0x04);
-  point.insert(point.end(), x.begin(), x.end());
-  point.insert(point.end(), y.begin(), y.end());
-  return ec_point_key(curve, point);
 }
 
 // r || s, each `field` octets, as a DER Ecdsa-Sig-Value.
@@ -404,12 +394,6 @@ const char* ec_crv_for(const std::string& alg) {
   return nullptr;
 }
 
-const EVP_MD* ec_md(const std::string& alg) {
-  if (alg == "ES384") return EVP_sha384();
-  if (alg == "ES512") return EVP_sha512();
-  return EVP_sha256();
-}
-
 std::string join(const std::vector<std::string>& list) {
   std::string out;
   for (size_t i = 0; i < list.size(); i++) {
@@ -428,6 +412,48 @@ const char* const kXmlMlDsa44 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-4
 const char* const kXmlMlDsa65 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-65";
 const char* const kXmlMlDsa87 = "http://www.w3.org/2026/08/xmldsig-more#ml-dsa-87";
 const char* const kXmlSlhDsaSha2128s = "http://www.w3.org/2026/08/xmldsig-more#slh-dsa-sha2-128s";
+
+// The OpenSSL name of a post-quantum SignatureMethod, or nullptr.
+const char* xml_pq_name(const std::string& method_uri) {
+  if (method_uri == kXmlMlDsa44) return "ML-DSA-44";
+  if (method_uri == kXmlMlDsa65) return "ML-DSA-65";
+  if (method_uri == kXmlMlDsa87) return "ML-DSA-87";
+  if (method_uri == kXmlSlhDsaSha2128s) return "SLH-DSA-SHA2-128s";
+  return nullptr;
+}
+
+// This library's key rules for a JWK handed to the standard library, the ones
+// its own key import held before: RSA of 2048 bits or more with an odd public
+// exponent other than 1, EC coordinates of the curve's length, OKP keys of
+// the curve's length, every member canonical base64url. The curve check of
+// the point is the standard library's import.
+bool jwk_meets_rules(const Jwk& key) {
+  Bytes a;
+  Bytes b;
+  if (key.kty == "RSA") {
+    if (!b64url(key.n, a) || !b64url(key.e, b) || a.empty() || b.empty()) return false;
+    size_t lead = 0;
+    while (lead < a.size() && a[lead] == 0) lead++;
+    if (lead == a.size()) return false;
+    size_t bits = (a.size() - lead - 1) * 8;
+    for (unsigned char top = a[lead]; top; top >>= 1) bits++;
+    bool e_one = true;
+    for (size_t i = 0; i + 1 < b.size(); i++)
+      if (b[i] != 0) e_one = false;
+    if (b.back() != 1) e_one = false;
+    return bits >= 2048 && (b.back() & 1) == 1 && !e_one;
+  }
+  if (key.kty == "EC") {
+    const Curve* curve = curve_named(key.crv);
+    if (!curve || !b64url(key.x, a) || !b64url(key.y, b)) return false;
+    return a.size() == static_cast<size_t>(curve->field) && b.size() == static_cast<size_t>(curve->field);
+  }
+  if (key.kty == "OKP") {
+    if (!b64url(key.x, a)) return false;
+    return (key.crv == "Ed25519" && a.size() == 32) || (key.crv == "Ed448" && a.size() == 57);
+  }
+  return false;
+}
 
 }  // namespace
 
@@ -469,26 +495,37 @@ bool jwk_applies(const std::string& alg, const std::string& kid, const Jwk& key)
 bool verify_jws(const std::string& alg, const Jwk& key, const std::string& signing_input, const unsigned char* sig,
                 size_t sig_len) {
   if (!jwk_applies(alg, "", key) || sig == nullptr) return false;
+  // A compact token of more than 1 MiB is refused on every row, the cap
+  // libjwt applies on the standard ones.
+  constexpr size_t kMaxToken = static_cast<size_t>(1) << 20;
+  if (signing_input.size() > kMaxToken || sig_len > kMaxToken ||
+      signing_input.size() + 1 + (sig_len * 4 + 2) / 3 > kMaxToken)
+    return false;
+  jose_std::init();
+  // The provider is the algorithm table's (src/crypto_table.cpp). The checks
+  // above, and the caller's (the key from the JWKS by kid, the refusals), are
+  // the same for both.
+  if (crypto::is_standard(crypto::Family::JwsVerify, alg)) {
+    if (alg == "ES256K") require_curve(*curve_named("secp256k1"), alg);
+    if (!jwk_meets_rules(key)) return false;
+    return jose_std::verify(alg, key, signing_input, sig, sig_len);
+  }
   const auto* data = reinterpret_cast<const unsigned char*>(signing_input.data());
   size_t len = signing_input.size();
-  if (const EVP_MD* md = rsa_md(alg)) {
+  if (alg[0] == 'P') {
+    // RSASSA-PSS, with the salt length equal to the hash length (RFC 7518
+    // section 3.5) and MGF1 over the same hash.
+    const EVP_MD* md = rsa_md(alg);
+    if (md == nullptr || !jwk_meets_rules(key)) return false;
     Pkey pub = rsa_key(key);
     if (!pub) return false;
-    int padding = alg[0] == 'P' ? RSA_PKCS1_PSS_PADDING : RSA_PKCS1_PADDING;
-    return digest_verify(pub.get(), md, padding, data, len, sig, sig_len);
+    return digest_verify(pub.get(), md, RSA_PKCS1_PSS_PADDING, data, len, sig, sig_len);
   }
-  if (const char* crv = ec_crv_for(alg)) {
-    const Curve* curve = curve_named(crv);
-    if (alg == "ES256K") require_curve(*curve, alg);
-    Pkey pub = ec_key(*curve, key);
-    if (!pub) return false;
-    // JWS ECDSA is r || s only (RFC 7518 section 3.4), never DER.
-    return ecdsa_verify(pub.get(), ec_md(alg), curve->field, false, data, len, sig, sig_len);
-  }
-  if (alg == "EdDSA" || alg == "Ed25519") {
+  if (alg == "Ed25519") {
+    // RFC 9864's fully-specified name, which libjwt does not read.
     Bytes x;
     if (!b64url(key.x, x)) return false;
-    Pkey pub = ed_key(key.crv, x);  // the key's crv decides the curve (RFC 8037)
+    Pkey pub = ed_key(key.crv, x);
     if (!pub) return false;
     return eddsa_verify(pub.get(), data, len, sig, sig_len);
   }
@@ -525,32 +562,51 @@ bool xml_method_supported(const std::string& uri) {
   return false;
 }
 
+bool xml_key_fits(EVP_PKEY* key, const std::string& method_uri) {
+  if (!key) return false;
+  if (method_uri == kXmlRsaSha256 || method_uri == kXmlRsaSha384 || method_uri == kXmlRsaSha512)
+    return EVP_PKEY_is_a(key, "RSA") == 1 && EVP_PKEY_get_bits(key) >= 2048;
+  if (method_uri == kXmlEcdsaSha256 || method_uri == kXmlEcdsaSha384)
+    return EVP_PKEY_is_a(key, "EC") == 1 && EVP_PKEY_get_bits(key) >= 256;
+  const char* name = xml_pq_name(method_uri);
+  return name && EVP_PKEY_is_a(key, name) == 1;
+}
+
+bool ecdsa_der_as_raw(EVP_PKEY* key, const unsigned char* sig, size_t sig_len, std::vector<unsigned char>& raw) {
+  raw.clear();
+  if (!key || EVP_PKEY_is_a(key, "EC") != 1 || !is_strict_der(sig, sig_len)) return false;
+  int field = (EVP_PKEY_get_bits(key) + 7) / 8;
+  const unsigned char* p = sig;
+  ECDSA_SIG* value = d2i_ECDSA_SIG(nullptr, &p, static_cast<long>(sig_len));
+  if (!value) return false;
+  const BIGNUM* r = nullptr;
+  const BIGNUM* s = nullptr;
+  ECDSA_SIG_get0(value, &r, &s);
+  raw.assign(static_cast<size_t>(2 * field), 0);
+  bool ok = BN_num_bytes(r) <= field && BN_num_bytes(s) <= field && BN_bn2binpad(r, raw.data(), field) == field &&
+            BN_bn2binpad(s, raw.data() + field, field) == field;
+  ECDSA_SIG_free(value);
+  if (!ok) raw.clear();
+  return ok;
+}
+
 bool verify_xml(EVP_PKEY* key, const std::string& method_uri, const std::string& signed_info,
                 const unsigned char* sig, size_t sig_len) {
-  if (!key || !sig) return false;
+  if (!key || !sig || !xml_key_fits(key, method_uri)) return false;
   const auto* data = reinterpret_cast<const unsigned char*>(signed_info.data());
   size_t len = signed_info.size();
   const EVP_MD* md = nullptr;
   if (method_uri == kXmlRsaSha256) md = EVP_sha256();
   if (method_uri == kXmlRsaSha384) md = EVP_sha384();
   if (method_uri == kXmlRsaSha512) md = EVP_sha512();
-  if (md) {
-    if (EVP_PKEY_is_a(key, "RSA") != 1 || EVP_PKEY_get_bits(key) < 2048) return false;
-    return digest_verify(key, md, RSA_PKCS1_PADDING, data, len, sig, sig_len);
-  }
+  if (md) return digest_verify(key, md, RSA_PKCS1_PADDING, data, len, sig, sig_len);
   if (method_uri == kXmlEcdsaSha256) md = EVP_sha256();
   if (method_uri == kXmlEcdsaSha384) md = EVP_sha384();
   if (md) {
-    if (EVP_PKEY_is_a(key, "EC") != 1 || EVP_PKEY_get_bits(key) < 256) return false;
     int field = (EVP_PKEY_get_bits(key) + 7) / 8;
     return ecdsa_verify(key, md, field, true, data, len, sig, sig_len);
   }
-  const char* name = nullptr;
-  if (method_uri == kXmlMlDsa44) name = "ML-DSA-44";
-  if (method_uri == kXmlMlDsa65) name = "ML-DSA-65";
-  if (method_uri == kXmlMlDsa87) name = "ML-DSA-87";
-  if (method_uri == kXmlSlhDsaSha2128s) name = "SLH-DSA-SHA2-128s";
-  if (name) {
+  if (const char* name = xml_pq_name(method_uri)) {
     const PqAlg* pq = pq_named(name);
     if (sig_len != pq->sig_len) return false;
     return message_verify(key, name, data, len, sig, sig_len, "");

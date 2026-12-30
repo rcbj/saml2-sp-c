@@ -255,6 +255,10 @@ class Transmitter {
   const std::string& url() const { return stub_.url(); }
 
   // The next GET of the configuration waits in the stub until release().
+  // From now on the discovery document names jwks_uri twice, the first time
+  // with an address that does not answer.
+  void repeat_in_discovery() { repeat_ = true; }
+
   void hold_discovery() {
     std::lock_guard<std::mutex> lock(mu_);
     hold_ = true;
@@ -315,7 +319,8 @@ class Transmitter {
         cv_.notify_all();
         cv_.wait(lock, [this] { return released_; });
       }
-      reply.body = "{\"issuer\":\"" + base + "\",\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
+      reply.body = "{\"issuer\":\"" + base + "\"," + (repeat_ ? "\"jwks_uri\":\"" + base + "/nowhere\"," : std::string()) +
+                   "\"jwks_uri\":\"" + base + "/jwks\",\"configuration_endpoint\":\"" + base +
                    "/ssf/stream\",\"add_subject_endpoint\":\"" + base + "/ssf/subjects/add\",\"remove_subject_endpoint\":\"" + base +
                    "/ssf/subjects/remove\",\"delivery_methods_supported\":[\"urn:ietf:rfc:8936\"]}";
       return reply;
@@ -382,6 +387,7 @@ class Transmitter {
   std::string jwk_;
   std::mutex mu_;
   std::condition_variable cv_;
+  std::atomic<bool> repeat_{false};
   bool hold_ = false;
   bool entered_ = false;
   bool released_ = false;
@@ -683,6 +689,30 @@ void test_session_index() {
 
 }  // namespace
 
+// A transmitter answer that names a member twice is refused: start() fails
+// on such a discovery document, and succeeds on the same document without the
+// repeat.
+void test_repeated_member_refused() {
+  Transmitter tx;
+  Record record;
+  {
+    auto receiver = iya::saml::SignalsReceiver::create(options_for(tx, record, 60000));
+    receiver.start();
+    expect(!receiver.stream_id().empty(), "start succeeds on a discovery document without a repeated member");
+    receiver.stop();
+  }
+  tx.repeat_in_discovery();
+  auto receiver = iya::saml::SignalsReceiver::create(options_for(tx, record, 60000));
+  std::string error;
+  try {
+    receiver.start();
+  } catch (const std::exception& ex) {
+    error = ex.what();
+  }
+  expect(!error.empty(), "start accepted a discovery document that names jwks_uri twice");
+  receiver.stop();
+}
+
 int main(int argc, char** argv) {
   if (argc < 2) {
     std::cerr << "case name required\n";
@@ -695,6 +725,7 @@ int main(int argc, char** argv) {
     else if (name == "concurrency_ssf_poll_versus_stop") test_poll_versus_stop();
     else if (name == "concurrency_ssf_revoked_one_person") test_revoked_one_person();
     else if (name == "concurrency_session_index") test_session_index();
+    else if (name == "ssf_repeated_member_refused") test_repeated_member_refused();
     else {
       std::cerr << "unknown case " << name << "\n";
       return 2;

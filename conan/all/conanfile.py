@@ -1,4 +1,6 @@
 import os
+import shutil
+import subprocess
 
 from conan import ConanFile
 from conan.errors import ConanInvalidConfiguration
@@ -46,6 +48,14 @@ class IyaSaml2SpConan(ConanFile):
         cmake_layout(self, src_folder="src")
 
     def requirements(self):
+        # libjwt >= 3.8.0 and xmlsec1 >= 1.3.14 (its OpenSSL backend) are not
+        # in ConanCenter at those versions, so they are not requirements here:
+        # CMake finds them through pkg-config. Where the system does not
+        # package them, scripts/build-crypto-deps.sh builds both, pinned and
+        # checksummed, into a prefix; set PKG_CONFIG_PATH to its lib/pkgconfig.
+        # Run it with OPENSSL_PREFIX set to this recipe's resolved openssl
+        # package folder, so every library links the same OpenSSL.
+        # validate() refuses the build when they cannot be found.
         self.requires("openssl/[>=3.5 <4]")
         self.requires("libxml2/[>=2.12 <3]")
         self.requires("zlib/[>=1.2.11 <2]")
@@ -55,6 +65,13 @@ class IyaSaml2SpConan(ConanFile):
         # POSIX sockets and threads; the library has not been ported to Windows.
         if self.settings.os == "Windows":
             raise ConanInvalidConfiguration(f"{self.ref} does not support Windows yet")
+        # Releases before 0.5.0 carry their cryptography on OpenSSL alone.
+        if Version(self.version) >= "0.5.0" and (shutil.which("pkg-config") is None or subprocess.run(
+                ["pkg-config", "--atleast-version=3.8.0", "libjwt"]).returncode != 0 or subprocess.run(
+                ["pkg-config", "--atleast-version=1.3.14", "xmlsec1-openssl"]).returncode != 0):
+            raise ConanInvalidConfiguration(
+                f"{self.ref} needs libjwt >= 3.8.0 and xmlsec1 >= 1.3.14 through pkg-config; "
+                "scripts/build-crypto-deps.sh in the source tree builds both")
 
     def build_requirements(self):
         self.tool_requires("cmake/[>=3.16 <4]")
