@@ -737,7 +737,14 @@ void test_unusable_poll_answer_is_logged() {
   expect(record.ended.empty(), "a SET in a poll answer that names sets twice was handled");
   bool logged = false;
   for (const auto& line : record.lines) {
-    if (line.find("not a usable JSON object") != std::string::npos) logged = true;
+    if (line.find("not a usable JSON object") == std::string::npos) continue;
+    logged = true;
+    // Nothing of the body is in the line: not its members, not the SET.
+    for (const char* part : {"sets", "moreAvailable", "eyJ", "alice", "{", "\""}) {
+      expect(line.find(part) == std::string::npos, std::string("the log line carries part of the poll body (") + part + "): " + line);
+    }
+    expect(line.find("not JSON") != std::string::npos && line.find(" bytes)") != std::string::npos,
+           "the log line does not name the body's kind and length: " + line);
   }
   expect(logged, "the unusable poll answer was not logged");
 }
